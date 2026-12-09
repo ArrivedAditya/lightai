@@ -1,0 +1,69 @@
+# Example LightAI Body Configuration
+# Modules are organized into: sense (input) -> process (center) -> move (output)
+# Every module can also be swapped, enabled, or disabled at runtime.
+
+name: lightai-body
+
+default_process_mode: single  # single | parallel | sequential
+default_processor_id: general
+
+modules:
+  # 1. SENSE (Input): Perceives the stimulus and selects which Processing modules to activate.
+  - id: intent_sense
+    name: Intent & Perception Sense
+    stage: sense
+    adapter: openai_compat
+    model: qwen2.5-1.5b-instruct
+    base_url: http://localhost:8080
+    capabilities: ["perception", "routing"]
+    temperature: 0.0
+    priority: 10
+    system_prompt: >
+      You are the sensory perception organ. Given the user's stimulus and available
+      processing modules, respond ONLY with JSON:
+      {"process_mode": "single|parallel|sequential", "selected_processors": ["id1"], "perceptions": {"intent": "..."}}.
+
+  # 2. PROCESSING (Center): Specialized cognitive modules.
+  - id: coder
+    name: Code Processor
+    stage: process
+    adapter: openai_compat
+    model: qwen2.5-coder-3b-instruct
+    base_url: http://localhost:8081
+    capabilities: ["code", "debugging", "python", "sql"]
+    system_prompt: "You are a concise, accurate software engineering processor."
+    priority: 10
+
+  - id: reasoner
+    name: Logic & Math Processor
+    stage: process
+    adapter: openai_compat
+    model: phi-3-mini-4k-instruct
+    base_url: http://localhost:8082
+    capabilities: ["math", "logic", "analysis"]
+    system_prompt: "You are a rigorous analytical reasoning processor."
+    priority: 10
+
+  - id: general
+    name: General Processor
+    stage: process
+    adapter: openai_compat
+    model: llama-3.2-3b-instruct
+    base_url: http://localhost:8083
+    capabilities: ["general", "writing", "qa"]
+    system_prompt: "You are a helpful, clear general processor."
+    priority: 5
+
+  # 3. MOVEMENT (Output): Synthesizes thoughts into one unified voice/action.
+  - id: voice
+    name: Unified Voice Movement
+    stage: move
+    adapter: openai_compat
+    model: llama-3.2-3b-instruct
+    base_url: http://localhost:8083
+    capabilities: ["synthesis", "speech"]
+    temperature: 0.3
+    priority: 10
+    system_prompt: >
+      You are the movement/voice organ. Combine the user's stimulus and the processing
+      thoughts into one clear, cohesive, non-repetitive response.
