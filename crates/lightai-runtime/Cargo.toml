@@ -1,0 +1,16 @@
+[package]
+name = "lightai-runtime"
+description = "Application facade over LightAI configuration, plugins, and engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lightai-core.workspace = true
+lightai-config.workspace = true
+lightai-plugin.workspace = true
+lightai-engine.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

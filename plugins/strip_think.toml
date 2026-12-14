@@ -1,0 +1,15 @@
+# Deterministic formatter that strips reasoning blocks from the final draft.
+[plugin]
+id = "strip_think"
+name = "Strip Think"
+version = "0.1.0"
+description = "Removes <think>...</think> blocks from the final response"
+vendor = "lightai"
+capabilities = ["formatting"]
+stages = ["move"]
+streaming = false
+tools = false
+priority = 100
+
+[backend]
+kind = "strip_think"

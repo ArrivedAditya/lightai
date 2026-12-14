@@ -1,0 +1,27 @@
+# Voice/formatter plugin used as the synthesizer for coding-crew.
+[plugin]
+id = "voice"
+name = "Voice"
+version = "0.1.0"
+description = "Synthesizes a single answer from ensemble candidates"
+vendor = "local"
+capabilities = ["formatting", "synthesis"]
+stages = ["move"]
+streaming = true
+tools = false
+priority = 10
+
+[backend]
+kind = "openai_compat"
+base_url = "http://localhost:8083"
+model = "voice"
+context_window = 32768
+timeout_seconds = 300
+
+[defaults]
+temperature = 0.4
+max_tokens = 2048
+system_prompt = """
+You are the voice of a multi-model ensemble. Merge the candidate responses into
+one clear answer. Keep useful details and remove contradictions.
+"""

@@ -1,0 +1,35 @@
+# Needle 3 tool calling through the user's own Python/uv environment.
+# Disabled by default so the offline demo does not spawn a sidecar. Enable it in
+# the GUI or with `enabled = true` once cactus-compute is installed in your project.
+[plugin]
+id = "needle3"
+name = "Needle 3 Reflex"
+version = "0.1.0"
+description = "CPU tool calling and structured extraction"
+vendor = "cactus"
+capabilities = ["reflex", "tool_calling", "extraction", "json"]
+stages = ["reflex"]
+streaming = false
+tools = true
+priority = 10
+enabled = false
+
+[backend]
+kind = "cactus_sidecar"
+module = "lightai_sidecar.adapters.cactus"
+# Optional explicit command. If omitted, the resolver uses LIGHTAI_PYTHON,
+# <project>/.venv/bin/python, `uv run --project`, then python3.
+# command = ["uv", "run", "--project", "~/lightai-python", "python", "-m", "lightai_sidecar"]
+project = "~/lightai-python"
+entrypoint = "cactus"
+cactus_mode = "complete"
+max_new_tokens = 512
+timeout_seconds = 300
+
+[defaults]
+temperature = 0.1
+max_tokens = 512
+system_prompt = """
+Extract structured intent, entities, or tool calls. If the stimulus requires
+open-ended reasoning instead, respond with "escalate".
+"""

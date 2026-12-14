@@ -1,0 +1,13 @@
+[ensemble]
+id = "demo-sequential"
+name = "Demo Sequential"
+stage = "process"
+mode = "sequential"
+merge = "none"
+description = "Chain processors so each refines the previous draft."
+
+[[members]]
+plugin_id = "mock_alpha"
+
+[[members]]
+plugin_id = "mock_beta"

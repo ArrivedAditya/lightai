@@ -1,0 +1,15 @@
+# Offline demo processor A.
+[plugin]
+id = "mock_alpha"
+name = "Mock Alpha"
+version = "0.1.0"
+description = "Deterministic offline processor for demos and tests"
+vendor = "lightai"
+capabilities = ["general", "offline"]
+stages = ["process"]
+streaming = false
+priority = 20
+
+[backend]
+kind = "mock"
+mock_response = "Alpha: the plugin pipeline is wired correctly."

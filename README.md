@@ -1,110 +1,183 @@
 # LightAI
 
-An artificial intelligence made up of smaller artificial intelligences connected together by a shared **`Thread`**.
+LightAI is a native Rust core for composing small language models into one system.
+Every model integration is a **plugin**, and plugins can run alone or together in an
+**ensemble** on a shared `Thread`.
 
-LightAI models a **living body**:
+The desktop app is built with **GPUI** (no GTK shell). The same engine powers the CLI,
+the optional HTTP daemon, and the GUI.
 
-| Stage | Role | Behavior |
-| :--- | :--- | :--- |
-| **`sense`** | Input / Perception | Reads the incoming stimulus, extracts signals, and optionally selects which `process` modules and mode (`single`, `parallel`, `sequential`) to run. |
-| **`reflex`** | Fast-Path Action | Handles quick tool calls or structured extraction (e.g., **Needle 3**) and short-circuits slow `process` modules. Escalates automatically if no action fires. |
-| **`process`** | Core Reasoning | Runs one or more specialist models (e.g., **RWKV-7 G1m**) singly, concurrently on forked `Thread`s, or sequentially. |
-| **`move`** | Output / Voice | Synthesizes or formats the final response (e.g., `strip_think` removes `<think>...</think>` reasoning blocks). |
-
-Every module (`ModelModule`) is **hot-swappable at runtime** via `ModuleManager` (`register`, `swap`, `enable`, `disable`, `unregister`) or the HTTP API.
-
----
-
-## Installation
-
-```bash
-# Core package
-uv sync
-
-# With Cactus Compute SDK (for Needle 3)
-uv sync --extra cactus
-
-# With optional FastAPI HTTP server
-uv sync --extra server
-
-# Development (pytest, ruff)
-uv sync --extra dev
+```
+stimulus
+  -> sense     perceive the request, choose processors
+  -> reflex    fast tool calls / extraction, may short-circuit
+  -> process   one model, or an ensemble of models
+  -> move      voice and formatting
+  -> answer
 ```
 
----
+## Requirements
 
-## Quickstart: Needle 3 (Reflex) + RWKV-7 G1m (Processing)
+- Rust 1.85+ (the workspace pins stable in `rust-toolchain.toml`).
+- Linux desktop dependencies for the GUI:
 
-1. **Start RWKV-7 G1m via `llama.cpp`** with its native `65536` recurrent context window:
+  ```bash
+  sudo apt install build-essential pkg-config libfontconfig-dev \
+    libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
+  ```
+
+Python is **not** bundled. Plugins that need Python use the user's own `uv` project and
+environment; see [sidecar/README.md](sidecar/README.md).
+
+## Quick start
+
+The checked-in `lightai.toml` is an offline demo profile that uses deterministic mock
+plugins, so it runs without any model server:
+
+```bash
+cargo run -p lightai-cli -- plugins list
+cargo run -p lightai-cli -- ensembles list
+cargo run -p lightai-cli -- run "Explain the plugin pipeline." --ensemble demo-parallel --trace
+cargo run -p lightai-cli -- doctor
+```
+
+To use a real model, start an OpenAI-compatible server and point
+[`plugins/rwkv7_g1m.toml`](plugins/rwkv7_g1m.toml) at it:
 
 ```bash
 llama-server -m RWKV7-G1m-2.9B-Q4_K_M.gguf --port 8081 -c 65536
+cargo run -p lightai-cli -- run "Summarize this note." --ensemble coding-crew --trace
 ```
 
-2. **Run LightAI** with [lightai.rwkv7-needle3.yaml](lightai.rwkv7-needle3.yaml):
+Launch the desktop app with `cargo run -p lightai-gui -- --config lightai.toml`, or through
+the CLI once both binaries are built:
 
 ```bash
-uv run --extra cactus lightai run "Summarize and extract tasks from this note..." \
-  -c lightai.rwkv7-needle3.yaml --trace
+cargo build -p lightai-gui
+cargo run -p lightai-cli -- gui --config lightai.toml
 ```
 
-- `needle3` runs first in `Stage.REFLEX` via `cactus-compute`. If it produces a tool call, it short-circuits `Stage.PROCESS`; otherwise (`function_calls: []`), it escalates to `rwkv7_g1m`.
-- `strip_think` runs in `Stage.MOVE` to strip `<think>...</think>` blocks from the final output.
-
----
-
-## CLI Commands
+## Commands
 
 ```bash
-# One-shot stimulus
-uv run lightai run "Your prompt" -c lightai.example.yaml --trace
-
-# Interactive multi-turn chat sharing one Thread
-uv run lightai chat -c lightai.example.yaml --trace
-
-# List Sense / Reflex / Process / Move modules and check health
-uv run lightai modules -c lightai.example.yaml
-
-# Start OpenAI-compatible HTTP server (requires --extra server)
-uv run --extra server lightai serve -c lightai.example.yaml --port 8000
+lightai run "<prompt>" [--config lightai.toml] [--ensemble ID] [--mode MODE] [--plugin ID] [--trace]
+lightai chat [...]
+lightai plugins list
+lightai plugins check
+lightai ensembles list
+lightai migrate <legacy.yaml> --out migrated/
+lightai doctor
+lightai serve [--host 127.0.0.1] [--port 8000]
+lightai gui
 ```
 
----
+`--mode` accepts `single`, `parallel`, `sequential`, `race`, or `compare`.
+`--plugin` is repeatable and restricts a run to specific plugin IDs.
 
-## Runtime Hot-Swapping (Python API & HTTP)
+## Plugins
 
-Swap, enable, or disable any module live without restarting:
+A plugin is a TOML manifest plus a compiled-in adapter kind. Manifests are data; they cannot
+execute arbitrary code. Ships with five adapters:
 
-```python
-from lightai import LightAI, MockBackend, ModelModule, Stage
+| Kind | Purpose |
+| :--- | :--- |
+| `openai_compat` | llama.cpp, vLLM, LM Studio, Ollama, OpenAI, RWKV server |
+| `python_sidecar` | Cactus/Needle 3, Hugging Face, torch, or your own Python code |
+| `cactus_sidecar` | Preset of `python_sidecar` for Cactus |
+| `mock` | Deterministic offline demos and tests |
+| `strip_think` | Remove `<think>...</think>` blocks in the move stage |
 
-ai = LightAI.from_config("lightai.rwkv7-needle3.yaml")
+Example:
 
-# Swap a module at runtime
-await ai.modules.swap(
-    "rwkv7_g1m",
-    ModelModule(
-        id="rwkv7_g1m",
-        name="Faster Model",
-        stage=Stage.PROCESS,
-        backend=MockBackend("quick answer"),
-    ),
-)
+```toml
+[plugin]
+id = "rwkv7_g1m"
+name = "RWKV-7 G1m"
+stages = ["process"]
+capabilities = ["reasoning", "long_context", "general"]
 
-reply, thread = await ai.chat("Hello!")
+[backend]
+kind = "openai_compat"
+base_url = "http://localhost:8081"
+model = "rwkv7-g1m"
+context_window = 65536
+
+[defaults]
+temperature = 0.7
+max_tokens = 2048
 ```
 
-HTTP endpoints when running `lightai serve`:
-- `POST /v1/chat/completions` — OpenAI-compatible chat endpoint
-- `GET /v1/modules` — List modules grouped by `sense`, `reflex`, `process`, `move`
-- `POST /v1/modules/{module_id}/toggle` — Enable/disable a module at runtime
-- `PUT /v1/modules/{module_id}` — Swap a module's model, endpoint, or prompt at runtime
-- `GET /health` — Health check across all registered modules
+User manifests load from `./plugins/*.toml` and `$XDG_CONFIG_HOME/lightai/plugins/*.toml`.
+Project manifests override user manifests with the same ID. See [docs/plugins.md](docs/plugins.md).
 
----
+## Ensembles
 
-## Running Tests
+An ensemble is a named set of plugins with a mode and a merge strategy. Presets live in
+[`ensembles/`](ensembles) and are shared by the GUI and CLI.
+
+| Mode | Behavior |
+| :--- | :--- |
+| `single` | Run one member. |
+| `parallel` | Fan out on forked threads, wait for all, then merge. |
+| `sequential` | Chain members, each seeing the previous draft. |
+| `race` | First successful non-empty response wins; cancel losers. |
+| `compare` | Run all members and return separate outputs, never merged. |
+
+Merges: `concat`, `synthesize`, `vote`, `best_of`, `first_success`, `none`.
+See [docs/ensembles.md](docs/ensembles.md).
+
+## Python-backed plugins
+
+`python_sidecar` starts a user-owned Python process lazily and speaks JSON Lines over stdio.
+Interpreter resolution is explicit and diagnosable:
+
+1. `command` in the manifest.
+2. `LIGHTAI_PYTHON`.
+3. `<project>/.venv/bin/python`.
+4. `uv run --project <project> python -m lightai_sidecar`.
+5. `python3 -m lightai_sidecar` on `PATH`.
+
+The protocol host ships in [`sidecar/lightai_sidecar/`](sidecar/lightai_sidecar); it is not the legacy
+engine. Add any Python dependency you need to your own project, then point a manifest at your
+module with `entrypoint = "my_package:MyPlugin"`.
+
+## Repository layout
+
+```
+crates/
+  lightai-core      Thread, stages, messages, traces
+  lightai-config    TOML/YAML manifests, ensembles, migration
+  lightai-plugin    plugin trait, registry, adapters
+  lightai-engine    sense/reflex/process/move, modes, merges
+  lightai-runtime   facade used by CLI, daemon, and GUI
+  lightai-cli       `lightai` binary
+  lightai-daemon    optional axum HTTP/SSE server
+  lightai-gui       GPUI desktop app
+plugins/            example plugin manifests
+ensembles/          example ensemble presets
+sidecar/            Python protocol host
+legacy/python/      frozen Python reference implementation
+docs/               architecture, guides, and ADRs
+```
+
+## Migration
+
+The previous Python implementation is frozen under [`legacy/python/`](legacy/python) as a
+behavioral reference. It receives no new features. Convert legacy YAML with:
 
 ```bash
-uv run --extra dev pytest -v
+cargo run -p lightai-cli -- migrate legacy/python/lightai.example.yaml --out migrated/
 ```
+
+`lightai` still loads legacy YAML directly during the transition. See
+[docs/migration-python.md](docs/migration-python.md).
+
+## Development
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Architecture decisions are recorded in [`docs/adr/`](docs/adr).

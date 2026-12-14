@@ -1,0 +1,10 @@
+[ensemble]
+id = "move-strip-think"
+name = "Move: Strip Think"
+stage = "move"
+mode = "single"
+merge = "none"
+description = "Final formatter used by default; strips reasoning blocks from the draft."
+
+[[members]]
+plugin_id = "strip_think"

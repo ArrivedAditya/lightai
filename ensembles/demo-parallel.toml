@@ -1,0 +1,13 @@
+[ensemble]
+id = "demo-parallel"
+name = "Demo Parallel"
+stage = "process"
+mode = "parallel"
+merge = "concat"
+description = "Run both offline processors at the same time and concatenate their outputs."
+
+[[members]]
+plugin_id = "mock_alpha"
+
+[[members]]
+plugin_id = "mock_beta"

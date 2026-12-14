@@ -1,0 +1,21 @@
+[package]
+name = "lightai-engine"
+description = "Sense, reflex, process, and move pipeline with ensembles for LightAI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lightai-core.workspace = true
+lightai-config.workspace = true
+lightai-plugin.workspace = true
+futures.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true

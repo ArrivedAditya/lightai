@@ -1,0 +1,16 @@
+# Offline reflex demo that always escalates to the processing stage.
+[plugin]
+id = "mock_reflex"
+name = "Mock Reflex"
+version = "0.1.0"
+description = "Deterministic reflex that declines every request"
+vendor = "lightai"
+capabilities = ["reflex", "offline"]
+stages = ["reflex"]
+streaming = false
+priority = 1
+enabled = false
+
+[backend]
+kind = "mock"
+mock_response = "escalate"

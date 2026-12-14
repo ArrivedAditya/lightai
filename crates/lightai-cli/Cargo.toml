@@ -1,0 +1,23 @@
+[package]
+name = "lightai-cli"
+description = "Command-line interface for LightAI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "lightai"
+path = "src/main.rs"
+
+[dependencies]
+lightai-core.workspace = true
+lightai-config.workspace = true
+lightai-plugin.workspace = true
+lightai-engine.workspace = true
+lightai-runtime.workspace = true
+lightai-daemon.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

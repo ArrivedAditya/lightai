@@ -1,0 +1,13 @@
+# Disabled by default. Enable once cactus-compute and Needle 3 weights are
+# installed in your user-owned uv project.
+[ensemble]
+id = "reflex-needle3"
+name = "Reflex: Needle 3"
+stage = "reflex"
+mode = "single"
+merge = "none"
+enabled = false
+description = "Reflex-only preset for Cactus/Needle 3 structured extraction."
+
+[[members]]
+plugin_id = "needle3"

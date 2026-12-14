@@ -1,0 +1,13 @@
+[ensemble]
+id = "demo-race"
+name = "Demo Race"
+stage = "process"
+mode = "race"
+merge = "first_success"
+description = "First non-empty response wins; the other member is cancelled."
+
+[[members]]
+plugin_id = "mock_alpha"
+
+[[members]]
+plugin_id = "mock_beta"

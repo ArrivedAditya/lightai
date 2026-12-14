@@ -1,0 +1,19 @@
+# LightAI project profile.
+#
+# This demo profile runs entirely offline with deterministic mock processors.
+# Point the openai_compat plugins at your own servers, or enable the Python
+# sidecar plugins once your uv project is ready.
+
+name = "lightai-demo"
+default_process_ensemble = "demo-parallel"
+default_process_mode = "parallel"
+
+plugin_dirs = ["plugins"]
+ensemble_dirs = ["ensembles"]
+
+[sidecar]
+# Explicit interpreter; takes precedence over all automatic resolution.
+# python = "~/.local/share/uv/python/cpython-3.14/bin/python"
+# User-owned uv project that contains cactus-compute or your own Python plugins.
+# project = "~/lightai-python"
+uv = "uv"

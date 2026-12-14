@@ -7,3 +7,14 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+
+# Rust
+target/
+**/*.rs.bk
+
+# Local migration output
+migrated/
+
+# Editor / OS
+.DS_Store
+*.log

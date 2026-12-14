@@ -1,0 +1,30 @@
+# RWKV-7 G1m: long-context recurrent processor.
+# Serve it with llama.cpp, vLLM, or the RWKV OpenAI-compatible server.
+[plugin]
+id = "rwkv7_g1m"
+name = "RWKV-7 G1m"
+version = "0.1.0"
+description = "Long-context recurrent processor"
+vendor = "local"
+capabilities = ["reasoning", "long_context", "general"]
+stages = ["process"]
+streaming = true
+tools = false
+priority = 10
+
+[backend]
+kind = "openai_compat"
+base_url = "http://localhost:8081"
+model = "rwkv7-g1m"
+context_window = 65536
+timeout_seconds = 900
+
+[defaults]
+temperature = 0.7
+max_tokens = 2048
+system_prompt = """
+Answer the user's request directly and concisely.
+"""
+
+[ui]
+order = ["base_url", "model", "temperature", "max_tokens", "system_prompt"]

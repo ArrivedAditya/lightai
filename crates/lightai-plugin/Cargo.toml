@@ -1,0 +1,24 @@
+[package]
+name = "lightai-plugin"
+description = "Model plugin trait, registry, and built-in adapters for LightAI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lightai-core.workspace = true
+lightai-config.workspace = true
+async-stream.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+futures-util.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true

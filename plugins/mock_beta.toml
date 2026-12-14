@@ -1,0 +1,15 @@
+# Offline demo processor B.
+[plugin]
+id = "mock_beta"
+name = "Mock Beta"
+version = "0.1.0"
+description = "Second deterministic processor for ensemble demos"
+vendor = "lightai"
+capabilities = ["general", "offline"]
+stages = ["process"]
+streaming = false
+priority = 15
+
+[backend]
+kind = "mock"
+mock_response = "Beta: each plugin runs independently and can be composed."
