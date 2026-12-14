@@ -31,10 +31,13 @@ TraceOpt = Annotated[
 def _print_traces(thread: Thread) -> None:
     typer.echo("\n--- Thread Trace ---")
     for ev in thread.traces:
-        typer.echo(
+        line = (
             f"[{ev.step}] {ev.stage.value:7s} | {ev.module_id:<15s} | "
             f"{ev.action:<5s} | {ev.latency_ms:.1f}ms"
         )
+        if ev.details:
+            line += f" | {ev.details}"
+        typer.echo(line)
 
 
 @app.command()
@@ -87,7 +90,7 @@ def modules(
     """List registered Sense, Processing, and Movement modules and check health."""
     ai = LightAI.from_config(config)
     health = asyncio.run(ai.modules.health_check_all())
-    for stage in (Stage.SENSE, Stage.PROCESS, Stage.MOVE):
+    for stage in (Stage.SENSE, Stage.REFLEX, Stage.PROCESS, Stage.MOVE):
         typer.echo(f"\n[{stage.value.upper()}]")
         mods = ai.modules.get_stage(stage, enabled_only=False)
         if not mods:

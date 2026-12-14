@@ -59,7 +59,7 @@ def create_app(ai: LightAI) -> FastAPI:
             stage.value: [
                 m.to_summary() for m in ai.modules.get_stage(stage, enabled_only=False)
             ]
-            for stage in (Stage.SENSE, Stage.PROCESS, Stage.MOVE)
+            for stage in (Stage.SENSE, Stage.REFLEX, Stage.PROCESS, Stage.MOVE)
         }
 
     @api.post("/v1/modules/{module_id}/toggle")

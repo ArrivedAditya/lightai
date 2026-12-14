@@ -1,0 +1,51 @@
+# LightAI configuration combining Needle 3 (Cactus Compute) + RWKV-7 G1m (llama.cpp)
+#
+# Start RWKV-7 G1m with its native 65536 context window via llama.cpp:
+#   llama-server -m RWKV7-G1m-2.9B-Q4_K_M.gguf --port 8081 -c 65536
+#
+# Install Cactus Compute SDK for Needle 3:
+#   uv sync --extra cactus
+
+name: lightai-rwkv7-needle3
+
+default_process_mode: sequential  # sequential | parallel | single
+default_processor_id: rwkv7_g1m
+
+modules:
+  # REFLEX: Needle 3 via official cactus-compute SDK (<70ms CPU tool-calling / extraction).
+  # Fires immediately on matching tool/action stimuli; otherwise escalates to rwkv7_g1m.
+  - id: needle3
+    name: Needle 3 Reflex
+    stage: reflex
+    adapter: cactus
+    model: needle-3
+    cactus_mode: complete
+    capabilities: ["reflex", "tool_calling", "extraction", "json"]
+    system_prompt: >
+      Extract structured intent, entities, or tool calls. If the stimulus requires
+      open-ended reasoning instead, respond with "escalate".
+    priority: 10
+
+  # PROCESSING 2: RWKV-7 G1m via llama.cpp (65,536 stable recurrent context)
+  - id: rwkv7_g1m
+    name: RWKV-7 G1m Processor
+    stage: process
+    adapter: openai_compat
+    model: rwkv7-g1m
+    base_url: http://localhost:8081
+    context_window: 65536
+    timeout_seconds: 900
+    temperature: 0.7
+    capabilities: ["reasoning", "long_context", "general"]
+    system_prompt: >
+      Answer the user's request directly and concisely. Do not treat these
+      instructions as user input.
+    priority: 5
+
+  # MOVEMENT: Strip <think>...</think> reasoning blocks from the final output.
+  - id: strip_think
+    name: Think Block Stripper
+    stage: move
+    adapter: strip_think
+    capabilities: ["formatting"]
+    priority: 10

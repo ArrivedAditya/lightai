@@ -15,6 +15,7 @@ class Stage(str, Enum):
     """Body stages for LightAI modules."""
 
     SENSE = "sense"       # Input: perception & signal encoding
+    REFLEX = "reflex"     # Fast-path: immediate tool/action bypasses slow processing
     PROCESS = "process"   # Center: reasoning & specialist processing
     MOVE = "move"         # Output: synthesis, speech & action
 

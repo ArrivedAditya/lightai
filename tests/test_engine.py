@@ -114,3 +114,65 @@ async def test_runtime_module_swap_between_calls() -> None:
     )
     second = await ai.ask("Write code")
     assert "def f(): return 99" in second
+
+
+async def test_reflex_short_circuits_and_escalates() -> None:
+    mgr = ModuleManager()
+    proc_backend = MockBackend("deep thought")
+
+    def reflex_fn(msgs: list[dict[str, str]]) -> str:
+        text = msgs[-1]["content"].lower()
+        if "timer" in text:
+            return '{"action": "set_timer", "minutes": 5}'
+        if "note" in text:
+            return '{"type": "call", "function_calls": []}'
+        return "escalate"
+
+    await mgr.register(
+        ModelModule(
+            id="needle3",
+            name="Needle 3 Reflex",
+            stage=Stage.REFLEX,
+            backend=CallableBackend(reflex_fn),
+        )
+    )
+    await mgr.register(
+        ModelModule(
+            id="rwkv7",
+            name="RWKV-7",
+            stage=Stage.PROCESS,
+            backend=proc_backend,
+        )
+    )
+    await mgr.register(
+        ModelModule(
+            id="voice",
+            name="Voice",
+            stage=Stage.MOVE,
+            backend=CallableBackend(lambda msgs: f"OUT: {msgs[-1]['content']}"),
+        )
+    )
+
+    ai = LightAI(manager=mgr)
+
+    # 1. Reflex fires -> skips Stage.PROCESS completely
+    reply1, thread1 = await ai.chat("Set a timer for 5 minutes")
+    assert '"set_timer"' in reply1
+    assert thread1.state["reflex_triggered"] == "needle3"
+    assert [t.stage for t in thread1.traces] == [Stage.REFLEX, Stage.MOVE]
+    assert len(proc_backend.calls) == 0
+
+    # 2. Reflex passes -> escalates to Stage.PROCESS
+    reply2, thread2 = await ai.chat("Explain quantum mechanics")
+    assert "deep thought" in reply2
+    assert "reflex_triggered" not in thread2.state
+    assert [t.stage for t in thread2.traces] == [Stage.PROCESS, Stage.MOVE]
+    assert len(proc_backend.calls) == 1
+
+    # 3. Cactus-style empty function_calls -> escalates to Stage.PROCESS
+    reply3, thread3 = await ai.chat("Summarize this note")
+    assert "deep thought" in reply3
+    assert "reflex_triggered" not in thread3.state
+    assert [t.stage for t in thread3.traces] == [Stage.PROCESS, Stage.MOVE]
+    assert len(proc_backend.calls) == 2
+

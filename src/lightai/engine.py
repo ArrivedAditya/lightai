@@ -46,20 +46,25 @@ class ThreadEngine:
         process_mode: ProcessMode | None = None,
         processor_ids: list[str] | None = None,
     ) -> ModuleResponse:
-        """Run one full Sense -> Process -> Move cycle on the given Thread."""
+        """Run one full Sense -> Reflex -> Process -> Move cycle on the given Thread."""
         # Reset per-turn transient state while preserving conversation messages
         thread.state.pop("selected_processors", None)
         thread.state.pop("process_mode", None)
+        thread.state.pop("reflex_triggered", None)
         thread.state["perceptions"] = {}
         thread.state["thoughts"] = {}
 
         await self._run_sense(thread)
-        last_process_resp = await self._run_process(
-            thread,
-            mode_override=process_mode,
-            processor_ids_override=processor_ids,
-        )
-        final_resp = await self._run_move(thread, fallback=last_process_resp)
+        reflex_resp = await self._run_reflex(thread)
+        if reflex_resp is not None:
+            final_resp = await self._run_move(thread, fallback=reflex_resp)
+        else:
+            last_process_resp = await self._run_process(
+                thread,
+                mode_override=process_mode,
+                processor_ids_override=processor_ids,
+            )
+            final_resp = await self._run_move(thread, fallback=last_process_resp)
 
         thread.add_message(
             role=Role.ASSISTANT,
@@ -68,6 +73,54 @@ class ThreadEngine:
             stage=final_resp.stage,
         )
         return final_resp
+
+    @staticmethod
+    def _is_reflex_pass(content: str) -> bool:
+        """Return True when a reflex module declines to handle the stimulus."""
+        stripped = content.strip()
+        if not stripped or stripped.lower() in {"null", "none", "pass", "escalate"}:
+            return True
+        parsed = _parse_json_dict(stripped)
+        if parsed is not None:
+            if parsed.get("escalate") is True:
+                return True
+            if "results" in parsed and not parsed["results"]:
+                return True
+            if "tool_calls" in parsed and not parsed["tool_calls"]:
+                return True
+            if "function_calls" in parsed and not parsed["function_calls"]:
+                return True
+        return False
+
+    async def _run_reflex(self, thread: Thread) -> ModuleResponse | None:
+        reflex_modules = self.manager.get_stage(Stage.REFLEX, enabled_only=True)
+        for mod in reflex_modules:
+            try:
+                resp = await mod.execute(thread)
+            except Exception as exc:  # noqa: BLE001 - isolate failing reflex organs
+                thread.add_trace(
+                    stage=Stage.REFLEX,
+                    module_id=mod.id,
+                    action="error",
+                    details={"error": str(exc)},
+                )
+                continue
+
+            if self._is_reflex_pass(resp.content):
+                continue
+
+            thread.state["reflex_triggered"] = mod.id
+            thread.state["thoughts"][mod.id] = resp.content
+            thread.add_trace(
+                stage=Stage.REFLEX,
+                module_id=mod.id,
+                action="run",
+                latency_ms=resp.latency_ms,
+                tokens_in=resp.tokens_in,
+                tokens_out=resp.tokens_out,
+            )
+            return resp
+        return None
 
     async def _run_sense(self, thread: Thread) -> None:
         sense_modules = self.manager.get_stage(Stage.SENSE, enabled_only=True)

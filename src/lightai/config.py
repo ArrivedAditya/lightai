@@ -20,6 +20,8 @@ class AdapterType(str, Enum):
     """Supported backend adapter types."""
 
     OPENAI_COMPAT = "openai_compat"
+    CACTUS = "cactus"
+    STRIP_THINK = "strip_think"
     MOCK = "mock"
 
 
@@ -45,10 +47,13 @@ class ModuleConfig(BaseModel):
     system_prompt: str | None = None
     temperature: float = 0.7
     max_tokens: int | None = None
-    timeout_seconds: float = 60.0
+    context_window: int | None = None
+    timeout_seconds: float | None = 900.0
     priority: int = 0
     enabled: bool = True
     mock_response: str | None = None
+    cactus_weights: str | None = None
+    cactus_mode: str = "complete"  # complete | run
 
 
 class LightAIConfig(BaseModel):
