@@ -8,12 +8,11 @@ rust-version.workspace = true
 
 [dependencies]
 lightai-core.workspace = true
-lightai-config.workspace = true
 lightai-engine.workspace = true
 lightai-plugin.workspace = true
 lightai-runtime.workspace = true
 axum.workspace = true
-futures.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

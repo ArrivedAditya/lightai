@@ -19,5 +19,4 @@ lightai-runtime.workspace = true
 lightai-daemon.workspace = true
 clap.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true

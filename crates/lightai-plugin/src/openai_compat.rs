@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use async_stream::try_stream;
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures_util::stream::BoxStream;
+use futures_util::StreamExt;
 use lightai_config::PluginManifest;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Map, Value};

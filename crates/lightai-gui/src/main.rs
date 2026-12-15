@@ -5,15 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_channel::{Receiver, Sender};
 use gpui::{
     div, prelude::*, px, rgb, size, App, Bounds, Context, Div, FocusHandle, Focusable,
     KeyDownEvent, Render, SharedString, Task, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
-use lightai_core::{CombineMode, Stage, Thread, TraceEvent};
+use lightai_core::{CombineMode, MergeStrategy, Stage, Thread, TraceEvent};
 use lightai_engine::{EngineEvent, RunOutcome, RunOverrides};
 use lightai_runtime::LightAi;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -43,7 +43,7 @@ struct EnsembleInfo {
     id: String,
     name: String,
     mode: CombineMode,
-    merge: String,
+    merge: MergeStrategy,
     members: Vec<String>,
 }
 
@@ -75,6 +75,7 @@ struct LightAiApp {
     ensembles: Vec<EnsembleInfo>,
     selected_ensemble: Option<String>,
     mode_override: Option<CombineMode>,
+    merge_override: Option<MergeStrategy>,
     health: BTreeMap<String, String>,
     messages: Vec<ChatLine>,
     thread: Option<Thread>,
@@ -87,7 +88,7 @@ struct LightAiApp {
     error: Option<String>,
     running: bool,
     cancel: CancellationToken,
-    ui_tx: Sender<UiEvent>,
+    ui_tx: UnboundedSender<UiEvent>,
     _event_task: Task<()>,
 }
 
@@ -98,7 +99,7 @@ impl LightAiApp {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let (ui_tx, ui_rx) = async_channel::unbounded();
+        let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = Self {
             config_path,
             runtime,
@@ -107,6 +108,7 @@ impl LightAiApp {
             ensembles: Vec::new(),
             selected_ensemble: None,
             mode_override: None,
+            merge_override: None,
             health: BTreeMap::new(),
             messages: Vec::new(),
             thread: None,
@@ -127,9 +129,12 @@ impl LightAiApp {
         app
     }
 
-    fn spawn_event_loop(cx: &mut Context<Self>, receiver: Receiver<UiEvent>) -> Task<()> {
+    fn spawn_event_loop(
+        cx: &mut Context<Self>,
+        mut receiver: UnboundedReceiver<UiEvent>,
+    ) -> Task<()> {
         cx.spawn(async move |this, cx| {
-            while let Ok(event) = receiver.recv().await {
+            while let Some(event) = receiver.recv().await {
                 let updated = this.update(cx, |this, cx| this.handle_event(event, cx));
                 if updated.is_err() {
                     break;
@@ -159,7 +164,7 @@ impl LightAiApp {
                         id: ensemble.ensemble.id.clone(),
                         name: ensemble.ensemble.name.clone(),
                         mode: ensemble.ensemble.mode,
-                        merge: format!("{:?}", ensemble.effective_merge()).to_ascii_lowercase(),
+                        merge: ensemble.effective_merge(),
                         members: ensemble.enabled_member_ids(),
                     })
                     .collect();
@@ -195,7 +200,7 @@ impl LightAiApp {
                 .into_iter()
                 .map(|(id, status)| (id, status.to_string()))
                 .collect();
-            let _ = sender.send(UiEvent::Health(list)).await;
+            let _ = sender.send(UiEvent::Health(list));
         });
     }
 
@@ -233,6 +238,7 @@ impl LightAiApp {
         let overrides = RunOverrides {
             ensemble: self.selected_ensemble.clone(),
             mode: self.mode_override,
+            merge: self.merge_override,
             member_ids: None,
         };
         let thread = self.thread.take();
@@ -242,7 +248,7 @@ impl LightAiApp {
         let bridge_sender = sender.clone();
         self.runtime.spawn(async move {
             while let Some(event) = engine_rx.recv().await {
-                if bridge_sender.send(UiEvent::Engine(event)).await.is_err() {
+                if bridge_sender.send(UiEvent::Engine(event)).is_err() {
                     break;
                 }
             }
@@ -256,12 +262,10 @@ impl LightAiApp {
             };
             match result {
                 Ok((outcome, thread)) => {
-                    let _ = sender
-                        .send(UiEvent::Finished(Box::new(outcome), thread))
-                        .await;
+                    let _ = sender.send(UiEvent::Finished(Box::new(outcome), thread));
                 }
                 Err(error) => {
-                    let _ = sender.send(UiEvent::Failed(error.to_string())).await;
+                    let _ = sender.send(UiEvent::Failed(error.to_string()));
                 }
             }
         });
@@ -612,6 +616,46 @@ impl LightAiApp {
                 .child(mode_row),
         );
 
+        let merges = [
+            ("concat", MergeStrategy::Concat),
+            ("synthesize", MergeStrategy::Synthesize),
+            ("vote", MergeStrategy::Vote),
+            ("best_of", MergeStrategy::BestOf),
+            ("first_success", MergeStrategy::FirstSuccess),
+            ("none", MergeStrategy::None),
+        ];
+        let mut merge_row = div().flex().flex_wrap().gap_1();
+        for (label, merge) in merges {
+            let selected = self
+                .selected_ensemble()
+                .map(|ensemble| self.merge_override.unwrap_or(ensemble.merge) == merge)
+                .unwrap_or(false);
+            merge_row = merge_row.child(
+                div()
+                    .id(SharedString::from(format!("merge-{label}")))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(rgb(if selected { ACCENT_DIM } else { PANEL_ALT }))
+                    .text_color(rgb(if selected { TEXT } else { MUTED }))
+                    .text_xs()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.merge_override = Some(merge);
+                        cx.notify();
+                    }))
+                    .child(label.to_owned()),
+            );
+        }
+        rack = rack.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(rgb(MUTED)).child("merge"))
+                .child(merge_row),
+        );
+
         if let Some(ensemble) = self.selected_ensemble() {
             let mut members = div().flex().flex_col().gap_1();
             members = members.child(
@@ -620,12 +664,14 @@ impl LightAiApp {
                     .items_center()
                     .justify_between()
                     .child(div().text_xs().text_color(rgb(MUTED)).child("members"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!("merge {}", ensemble.merge)),
-                    ),
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                "merge {}",
+                                format!(
+                                    "{:?}",
+                                    self.merge_override.unwrap_or(ensemble.merge)
+                                )
+                                .to_ascii_lowercase()
+                            ))),
             );
             if ensemble.members.is_empty() {
                 members = members.child(

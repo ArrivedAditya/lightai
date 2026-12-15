@@ -12,11 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 lightai-core.workspace = true
-lightai-config.workspace = true
 lightai-engine.workspace = true
-lightai-plugin.workspace = true
 lightai-runtime.workspace = true
-async-channel.workspace = true
 gpui.workspace = true
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 tokio.workspace = true

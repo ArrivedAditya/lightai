@@ -83,6 +83,7 @@ Every stage can have an ensemble:
 lightai run "prompt" --ensemble coding-crew --trace
 lightai run "prompt" --ensemble demo-compare
 lightai run "prompt" --ensemble demo-parallel --mode sequential
+lightai run "prompt" --ensemble demo-parallel --merge vote
 lightai run "prompt" --ensemble coding-crew --plugin rwkv7_g1m --plugin qwen_coder
 ```
 

@@ -3,12 +3,38 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use uuid::Uuid;
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a short, unique, URL-safe identifier.
+pub fn new_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let count = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut value = nanos ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    value ^= u64::from(std::process::id()) << 32;
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^= value >> 31;
+    format!("{:012x}", value & 0xFFFF_FFFF_FFFF)
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
 
 /// Body stage a plugin or ensemble belongs to.
 #[derive(
@@ -128,7 +154,8 @@ pub struct Message {
     pub content: String,
     pub module_id: Option<String>,
     pub stage: Option<Stage>,
-    pub created_at: DateTime<Utc>,
+    /// Creation time as Unix seconds.
+    pub created_at: u64,
 }
 
 impl Message {
@@ -139,7 +166,7 @@ impl Message {
             content: content.into(),
             module_id: None,
             stage: None,
-            created_at: Utc::now(),
+            created_at: unix_seconds(),
         }
     }
 }
@@ -305,10 +332,6 @@ impl Thread {
 pub struct PromptMessage {
     pub role: Role,
     pub content: String,
-}
-
-fn new_id() -> String {
-    Uuid::new_v4().simple().to_string()[..12].to_owned()
 }
 
 #[cfg(test)]

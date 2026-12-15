@@ -10,7 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use lightai_core::Stage;
+use lightai_core::{MergeStrategy, Stage};
 use lightai_engine::{EngineEvent, RunOverrides};
 use lightai_runtime::LightAi;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,8 @@ pub struct ChatRequest {
     pub ensemble: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub merge: Option<MergeStrategy>,
     #[serde(default)]
     pub plugins: Option<Vec<String>>,
 }
@@ -186,6 +188,7 @@ async fn chat_completions(
             .transpose()
             .ok()
             .flatten(),
+        merge: body.merge,
         member_ids: body.plugins,
     };
     let ai = ai.read().await;
@@ -197,7 +200,7 @@ async fn chat_completions(
             let response = ChatResponse {
                 id: format!("chatcmpl-{}", thread.id),
                 object: "chat.completion".into(),
-                created: chrono_now(),
+                created: unix_now(),
                 model: body.model,
                 choices: vec![ChatChoice {
                     index: 0,
@@ -226,7 +229,7 @@ async fn chat_completions(
 async fn run_stream(
     State(ai): State<Shared>,
     Json(body): Json<ChatRequest>,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+) -> Sse<impl futures_util::stream::Stream<Item = Result<Event, Infallible>>> {
     let (sender, receiver) = mpsc::unbounded_channel::<EngineEvent>();
     let prompt = body
         .messages
@@ -244,6 +247,7 @@ async fn run_stream(
             .transpose()
             .ok()
             .flatten(),
+        merge: body.merge,
         member_ids: body.plugins,
     };
 
@@ -284,7 +288,7 @@ fn parse_mode(value: &str) -> Result<lightai_core::CombineMode, ()> {
     }
 }
 
-fn chrono_now() -> u64 {
+fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures_util::StreamExt;
 use lightai_config::{
     EnsembleFile, EnsembleMember, GenerationDefaults, GenerationOverrides, PluginManifest,
     ProjectConfig,
@@ -23,7 +23,6 @@ use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 /// A resolved ensemble member paired with its plugin handle.
 type ResolvedMember = (EnsembleMember, std::sync::Arc<dyn ModelPlugin>);
@@ -79,6 +78,7 @@ pub struct RunOutcome {
 pub struct RunOverrides {
     pub ensemble: Option<String>,
     pub mode: Option<CombineMode>,
+    pub merge: Option<MergeStrategy>,
     pub member_ids: Option<Vec<String>>,
 }
 
@@ -183,7 +183,7 @@ impl Engine {
         events: Option<UnboundedSender<EngineEvent>>,
         cancel: CancellationToken,
     ) -> Result<RunOutcome, EngineError> {
-        let run_id = Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let run_id = lightai_core::new_id();
         let result = self
             .run_inner(thread, overrides, events.clone(), run_id.clone(), cancel)
             .await;
@@ -462,6 +462,10 @@ impl Engine {
             if let Some(mode) = thread.state.process_mode {
                 ensemble.ensemble.mode = mode.into();
             }
+        }
+
+        if let Some(merge) = overrides.merge {
+            ensemble.ensemble.merge = merge;
         }
 
         if let Some(ids) = &overrides.member_ids {
@@ -1173,7 +1177,7 @@ async fn call_plugin(
     let request = GenerateRequest {
         messages,
         params,
-        request_id: Uuid::new_v4().simple().to_string()[..12].to_owned(),
+        request_id: lightai_core::new_id(),
         cancel: cancel.clone(),
     };
 

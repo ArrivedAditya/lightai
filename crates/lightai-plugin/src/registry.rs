@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::future::join_all;
+use futures_util::future::join_all;
 use lightai_config::{PluginManifest, SidecarSettings};
 use lightai_core::Stage;
 

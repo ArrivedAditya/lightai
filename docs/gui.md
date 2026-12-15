@@ -11,7 +11,7 @@ profile as the CLI, and runs the engine in-process. There is no GTK shell.
 ├──────────────┬────────────────────────────────────┬────────────────────┤
 │ Plugin       │ Conversation                       │ Ensemble rack      │
 │ library      │  messages + final merged answer    │  preset chips      │
-│ by stage     │                                    │  mode selector     │
+│ by stage     │                                    │  mode + merge      │
 │ health dots  │                                    │  members + status  │
 │              │  message input                     │  live outputs      │
 ├──────────────┴────────────────────────────────────┴────────────────────┤
@@ -22,7 +22,7 @@ profile as the CLI, and runs the engine in-process. There is no GTK shell.
 ## Behavior
 
 - Click a plugin to toggle it. Changes apply to the in-memory registry immediately.
-- Select an ensemble preset, then optionally override its mode.
+- Select an ensemble preset, then optionally override its mode or merge strategy.
 - Type a message and press Enter (or click Run). The engine streams member deltas into the live
   output panes and the final answer into the conversation.
 - Press Esc or click Cancel to cancel the active run.

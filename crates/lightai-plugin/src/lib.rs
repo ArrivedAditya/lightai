@@ -10,13 +10,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::stream::{self, BoxStream, StreamExt};
+use futures_util::stream::{self, BoxStream, StreamExt};
 use lightai_config::{BackendConfig, PluginManifest, SidecarSettings};
-use lightai_core::{PromptMessage, Stage};
+use lightai_core::{new_id, PromptMessage, Stage};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 pub use mock::MockPlugin;
 pub use openai_compat::OpenAiCompatPlugin;
@@ -114,7 +113,7 @@ impl GenerateRequest {
         Self {
             messages,
             params: GenerationParams::default(),
-            request_id: Uuid::new_v4().simple().to_string()[..12].to_owned(),
+            request_id: new_id(),
             cancel: CancellationToken::new(),
         }
     }

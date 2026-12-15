@@ -73,6 +73,9 @@ struct RunArgs {
     /// Override the combine mode.
     #[arg(long, short, value_enum)]
     mode: Option<ModeArg>,
+    /// Override the merge strategy.
+    #[arg(long, value_enum)]
+    merge: Option<MergeArg>,
     /// Restrict execution to these plugin IDs (repeatable).
     #[arg(long = "plugin", value_name = "ID")]
     plugins: Vec<String>,
@@ -89,6 +92,8 @@ struct ChatArgs {
     ensemble: Option<String>,
     #[arg(long, short, value_enum)]
     mode: Option<ModeArg>,
+    #[arg(long, value_enum)]
+    merge: Option<MergeArg>,
     #[arg(long = "plugin", value_name = "ID")]
     plugins: Vec<String>,
     #[arg(long, short)]
@@ -148,14 +153,41 @@ impl From<ModeArg> for CombineMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum MergeArg {
+    Concat,
+    Synthesize,
+    Vote,
+    #[value(name = "best_of")]
+    BestOf,
+    #[value(name = "first_success")]
+    FirstSuccess,
+    None,
+}
+
+impl From<MergeArg> for lightai_core::MergeStrategy {
+    fn from(value: MergeArg) -> Self {
+        match value {
+            MergeArg::Concat => lightai_core::MergeStrategy::Concat,
+            MergeArg::Synthesize => lightai_core::MergeStrategy::Synthesize,
+            MergeArg::Vote => lightai_core::MergeStrategy::Vote,
+            MergeArg::BestOf => lightai_core::MergeStrategy::BestOf,
+            MergeArg::FirstSuccess => lightai_core::MergeStrategy::FirstSuccess,
+            MergeArg::None => lightai_core::MergeStrategy::None,
+        }
+    }
+}
+
 fn overrides(
     ensemble: Option<String>,
     mode: Option<ModeArg>,
+    merge: Option<MergeArg>,
     plugins: Vec<String>,
 ) -> RunOverrides {
     RunOverrides {
         ensemble,
         mode: mode.map(Into::into),
+        merge: merge.map(Into::into),
         member_ids: if plugins.is_empty() {
             None
         } else {
@@ -205,7 +237,7 @@ async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
         .chat(
             args.prompt,
             None,
-            overrides(args.ensemble, args.mode, args.plugins),
+            overrides(args.ensemble, args.mode, args.merge, args.plugins),
         )
         .await?;
     println!("{}", outcome.response.content);
@@ -218,7 +250,7 @@ async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
 async fn chat(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
     let ai = LightAi::from_config(&args.config.config)?;
     let mut thread = ai.create_thread();
-    let overrides = overrides(args.ensemble, args.mode, args.plugins);
+    let overrides = overrides(args.ensemble, args.mode, args.merge, args.plugins);
     println!(
         "LightAI ({}) ready. Type 'exit' or 'quit' to stop.\n",
         ai.name()

@@ -60,7 +60,7 @@ cargo run -p lightai-cli -- gui --config lightai.toml
 ## Commands
 
 ```bash
-lightai run "<prompt>" [--config lightai.toml] [--ensemble ID] [--mode MODE] [--plugin ID] [--trace]
+lightai run "<prompt>" [--config lightai.toml] [--ensemble ID] [--mode MODE] [--merge MERGE] [--plugin ID] [--trace]
 lightai chat [...]
 lightai plugins list
 lightai plugins check
@@ -72,6 +72,7 @@ lightai gui
 ```
 
 `--mode` accepts `single`, `parallel`, `sequential`, `race`, or `compare`.
+`--merge` accepts `concat`, `synthesize`, `vote`, `best_of`, `first_success`, or `none`.
 `--plugin` is repeatable and restricts a run to specific plugin IDs.
 
 ## Plugins
