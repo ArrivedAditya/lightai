@@ -34,15 +34,19 @@ pub enum AdapterKind {
     PythonSidecar,
     /// Preset of `python_sidecar` for the Cactus/Needle 3 SDK.
     CactusSidecar,
+    /// Preset of `python_sidecar` that uses the official `openai` Python
+    /// package to talk to an RWKV-7 G1m server.
+    RwkvSidecar,
 }
 
 impl AdapterKind {
-    pub const ALL: [AdapterKind; 5] = [
+    pub const ALL: [AdapterKind; 6] = [
         AdapterKind::OpenAiCompat,
         AdapterKind::Mock,
         AdapterKind::StripThink,
         AdapterKind::PythonSidecar,
         AdapterKind::CactusSidecar,
+        AdapterKind::RwkvSidecar,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -52,6 +56,7 @@ impl AdapterKind {
             AdapterKind::StripThink => "strip_think",
             AdapterKind::PythonSidecar => "python_sidecar",
             AdapterKind::CactusSidecar => "cactus_sidecar",
+            AdapterKind::RwkvSidecar => "rwkv_sidecar",
         }
     }
 }
@@ -137,6 +142,17 @@ pub struct BackendConfig {
     #[serde(default)]
     pub max_new_tokens: Option<u32>,
 
+    // Reasoning controls (RWKV G1m thinking mode, llama.cpp, OpenAI-style APIs)
+    /// Reasoning effort: `none`, `minimal`, `low`, `medium`, or `high`.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Explicit thinking toggle. `None` leaves the server default in place.
+    #[serde(default)]
+    pub thinking: Option<bool>,
+    /// Optional token budget for reasoning/thinking.
+    #[serde(default)]
+    pub reasoning_budget: Option<i64>,
+
     /// Adapter-specific extension values.
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -164,6 +180,9 @@ impl BackendConfig {
             cactus_weights: None,
             cactus_mode: None,
             max_new_tokens: None,
+            reasoning_effort: None,
+            thinking: None,
+            reasoning_budget: None,
             extra: BTreeMap::new(),
         }
     }

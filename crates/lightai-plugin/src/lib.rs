@@ -179,7 +179,9 @@ pub fn build_plugin(
         lightai_config::AdapterKind::Mock => Arc::new(MockPlugin::new(manifest)),
         lightai_config::AdapterKind::StripThink => Arc::new(StripThinkPlugin::new(manifest)),
         lightai_config::AdapterKind::OpenAiCompat => Arc::new(OpenAiCompatPlugin::new(manifest)?),
-        lightai_config::AdapterKind::PythonSidecar | lightai_config::AdapterKind::CactusSidecar => {
+        lightai_config::AdapterKind::PythonSidecar
+        | lightai_config::AdapterKind::CactusSidecar
+        | lightai_config::AdapterKind::RwkvSidecar => {
             Arc::new(PythonSidecarPlugin::new(manifest, sidecar.clone()))
         }
     };
@@ -195,7 +197,9 @@ pub fn stages(manifest: &PluginManifest) -> &[Stage] {
 pub fn is_sidecar(backend: &BackendConfig) -> bool {
     matches!(
         backend.kind,
-        lightai_config::AdapterKind::PythonSidecar | lightai_config::AdapterKind::CactusSidecar
+        lightai_config::AdapterKind::PythonSidecar
+            | lightai_config::AdapterKind::CactusSidecar
+            | lightai_config::AdapterKind::RwkvSidecar
     )
 }
 

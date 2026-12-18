@@ -13,7 +13,7 @@ loop and another runtime to package and debug.
 Build the desktop app with GPUI 0.3, pinned to `=0.3.0`, using the `gpui_platform` crate with
 Wayland and X11 features. All GPUI API usage stays inside `lightai-gui`.
 
-The app owns a Tokio runtime. Engine events cross into GPUI through `async_channel`; a GPUI task
+The app owns a Tokio runtime. Engine events cross into GPUI through `tokio::sync::mpsc`; a GPUI task
 updates state and calls `cx.notify()`.
 
 ## Consequences

@@ -1,0 +1,12 @@
+# RWKV-7 G1m alone, in low reasoning mode for faster responses.
+# Pairs with plugins/rwkv7_g1m.toml (rwkv_sidecar via the openai Python package).
+[ensemble]
+id = "rwkv-low-reasoning"
+name = "RWKV-7 G1m (low reasoning)"
+stage = "process"
+mode = "single"
+merge = "none"
+description = "Fast RWKV-7 G1m answers with low reasoning effort."
+
+[[members]]
+plugin_id = "rwkv7_g1m"

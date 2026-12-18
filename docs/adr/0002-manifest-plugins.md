@@ -11,7 +11,7 @@ arbitrary shared objects or downloaded code is a security and stability risk for
 ## Decision
 
 A plugin is a TOML manifest plus one of a small set of adapter kinds compiled into the binary:
-`openai_compat`, `python_sidecar`, `cactus_sidecar`, `mock`, and `strip_think`.
+`openai_compat`, `python_sidecar`, `cactus_sidecar`, `rwkv_sidecar`, `mock`, and `strip_think`.
 
 Manifests are data. They select an adapter and supply configuration; they cannot execute code.
 Unknown kinds are rejected with the supported-kind list. New adapter kinds are a deliberate Rust

@@ -1,6 +1,6 @@
 //! `lightai` command-line interface.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -26,8 +26,10 @@ struct Cli {
 enum Command {
     /// Run one stimulus through the pipeline.
     Run(RunArgs),
-    /// Start an interactive multi-turn chat.
+    /// Start an interactive multi-turn chat (Ratatui TUI on a terminal).
     Chat(ChatArgs),
+    /// Launch the Ratatui terminal UI.
+    Tui(ChatArgs),
     /// Inspect registered plugins.
     Plugins {
         #[command(subcommand)]
@@ -98,6 +100,9 @@ struct ChatArgs {
     plugins: Vec<String>,
     #[arg(long, short)]
     trace: bool,
+    /// Use the plain line-based chat instead of the Ratatui TUI.
+    #[arg(long)]
+    plain: bool,
 }
 
 #[derive(Args)]
@@ -217,6 +222,7 @@ async fn execute(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Run(args) => run(args).await,
         Command::Chat(args) => chat(args).await,
+        Command::Tui(args) => tui(args).await,
         Command::Plugins { action } => match action {
             PluginsAction::List(config) => plugins_list(&config.config),
             PluginsAction::Check(config) => plugins_check(&config.config).await,
@@ -248,6 +254,31 @@ async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn chat(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if interactive && !args.plain {
+        return launch_tui(args).await;
+    }
+    plain_chat(args).await
+}
+
+async fn tui(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err("`lightai tui` requires an interactive terminal; use `lightai chat --plain` or `lightai run`".into());
+    }
+    launch_tui(args).await
+}
+
+async fn launch_tui(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let options = lightai_tui::TuiOptions {
+        config: args.config.config,
+        overrides: overrides(args.ensemble, args.mode, args.merge, args.plugins),
+        show_trace: args.trace,
+    };
+    lightai_tui::run(options).await?;
+    Ok(())
+}
+
+async fn plain_chat(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
     let ai = LightAi::from_config(&args.config.config)?;
     let mut thread = ai.create_thread();
     let overrides = overrides(args.ensemble, args.mode, args.merge, args.plugins);
@@ -386,6 +417,9 @@ async fn doctor(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
             .map(ToString::to_string)
             .unwrap_or_else(|| "unknown".into());
         println!("  {:<20} {:<10} {}", id, status, manifest.plugin.name);
+        if let Some(effort) = &manifest.backend.reasoning_effort {
+            println!("    reasoning_effort: {effort}");
+        }
         if lightai_plugin::is_sidecar(&manifest.backend) {
             let settings = ai.project.sidecar.clone();
             match resolve_command(&manifest.backend, &settings) {

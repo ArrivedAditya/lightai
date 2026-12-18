@@ -16,6 +16,7 @@ lightai-config.workspace = true
 lightai-plugin.workspace = true
 lightai-engine.workspace = true
 lightai-runtime.workspace = true
+lightai-tui.workspace = true
 lightai-daemon.workspace = true
 clap.workspace = true
 tokio.workspace = true

@@ -16,12 +16,10 @@ enabled = false
 
 [backend]
 kind = "cactus_sidecar"
-module = "lightai_sidecar.adapters.cactus"
 # Optional explicit command. If omitted, the resolver uses LIGHTAI_PYTHON,
 # <project>/.venv/bin/python, `uv run --project`, then python3.
 # command = ["uv", "run", "--project", "~/lightai-python", "python", "-m", "lightai_sidecar"]
 project = "~/lightai-python"
-entrypoint = "cactus"
 cactus_mode = "complete"
 max_new_tokens = 512
 timeout_seconds = 300

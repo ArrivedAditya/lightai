@@ -253,7 +253,7 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), ConfigError> {
                 )));
             }
         }
-        AdapterKind::PythonSidecar | AdapterKind::CactusSidecar => {
+        AdapterKind::PythonSidecar | AdapterKind::CactusSidecar | AdapterKind::RwkvSidecar => {
             let has_module = manifest
                 .backend
                 .module
@@ -264,7 +264,11 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), ConfigError> {
                 .command
                 .as_ref()
                 .is_some_and(|command| !command.is_empty());
-            if !has_module && !has_command {
+            let has_default_module = matches!(
+                manifest.backend.kind,
+                AdapterKind::CactusSidecar | AdapterKind::RwkvSidecar
+            );
+            if !has_module && !has_command && !has_default_module {
                 return Err(ConfigError::Validation(format!(
                     "plugin '{id}' uses a Python sidecar but has neither module nor command"
                 )));
@@ -281,6 +285,16 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), ConfigError> {
             }
         }
         AdapterKind::Mock | AdapterKind::StripThink => {}
+    }
+
+    if let Some(effort) = manifest.backend.reasoning_effort.as_deref() {
+        let allowed = ["none", "minimal", "low", "medium", "high"];
+        if !allowed.contains(&effort.trim().to_ascii_lowercase().as_str()) {
+            return Err(ConfigError::Validation(format!(
+                "plugin '{id}' has invalid reasoning_effort '{effort}'; expected one of {}",
+                allowed.join(", ")
+            )));
+        }
     }
 
     Ok(())

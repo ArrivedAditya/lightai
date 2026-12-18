@@ -4,11 +4,11 @@ LightAI is a Rust workspace. The core is headless; the CLI, daemon, and GPUI app
 frontends over the same runtime.
 
 ```
-lightai-cli ─┐
-lightai-gui ─┼─> lightai-runtime ─> lightai-engine ─> lightai-plugin
-lightai-daemon ┘                        │                │
-                                        v                v
-                                   lightai-core     lightai-config
+lightai-cli ──> lightai-tui ─┐
+lightai-gui ─────────────────┼─> lightai-runtime ─> lightai-engine ─> lightai-plugin
+lightai-daemon ──────────────┘                        │                │
+                                                      v                v
+                                                 lightai-core     lightai-config
 ```
 
 ## Crates
@@ -17,10 +17,11 @@ lightai-daemon ┘                        │                │
 | :--- | :--- |
 | `lightai-core` | `Thread`, `Stage`, `Role`, messages, trace events, fork/merge. No I/O. |
 | `lightai-config` | Project profile, plugin manifests, ensemble presets, env expansion, validation, legacy YAML import. |
-| `lightai-plugin` | `ModelPlugin` trait, registry, and adapters (`openai_compat`, `mock`, `strip_think`, `python_sidecar`, `cactus_sidecar`). |
+| `lightai-plugin` | `ModelPlugin` trait, registry, and adapters (`openai_compat`, `mock`, `strip_think`, `python_sidecar`, `cactus_sidecar`, `rwkv_sidecar`). |
 | `lightai-engine` | Sense/reflex/process/move pipeline, ensemble modes, merge strategies, cancellation, event stream. |
 | `lightai-runtime` | `LightAi` facade: load config, own plugin registry, run chats, expose health and ensembles. |
-| `lightai-cli` | `lightai` binary. |
+| `lightai-tui` | Ratatui terminal interface: streaming transcript, live member panes, trace panel, slash commands. |
+| `lightai-cli` | `lightai` binary; `chat` uses the TUI on a TTY (or `--plain`) and `tui` launches it explicitly. |
 | `lightai-daemon` | Optional axum server: OpenAI-compatible chat, plugin health, ensembles, SSE runs. |
 | `lightai-gui` | GPUI desktop shell. All GPUI API usage lives here. |
 
@@ -41,8 +42,8 @@ a sequential chain, a race, or a comparison.
 
 ## Execution model
 
-- Tokio provides the async runtime. The GUI owns a multi-thread runtime and communicates through
-  `async_channel`.
+- Tokio provides the async runtime. The GUI owns a multi-thread runtime and bridges events with
+  `tokio::sync::mpsc`; the TUI runs the engine in a Tokio task over the same channel type.
 - Parallel and race modes fork isolated threads; traces merge back with a `branch_id`.
 - `CancellationToken` propagates cancellation and timeouts. Cancellation always wins.
 - A member failure does not fail a run if another member succeeds. If every member fails, the
@@ -65,11 +66,15 @@ Validation rejects:
 - `synthesize` without a valid synthesizer;
 - `best_of` without a valid judge;
 - `openai_compat` backends without an `http(s)://` base URL and model;
-- sidecars without a module or a non-empty command.
+- `reasoning_effort` outside `none|minimal|low|medium|high`;
+- sidecars without a module or a non-empty command (presets such as `cactus_sidecar` and
+  `rwkv_sidecar` supply a default module).
 
 ## Frontends
 
 - **CLI** loads the runtime directly and is the reference for scripts and CI.
+- **TUI** (`lightai-tui`) renders the Ratatui interface and streams engine events into member
+  panes. Cancellation preserves the current `Thread` and its trace.
 - **GUI** runs the engine in-process. A Tokio task bridges engine events to the GPUI entity.
 - **Daemon** is optional and disabled by default. It exposes `/v1/chat/completions`,
   `/v1/plugins`, `/v1/ensembles`, `/v1/runs/stream` (SSE), and `/health`.

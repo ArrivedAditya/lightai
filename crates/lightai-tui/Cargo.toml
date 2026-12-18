@@ -1,0 +1,17 @@
+[package]
+name = "lightai-tui"
+description = "Ratatui terminal interface for LightAI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lightai-core.workspace = true
+lightai-engine.workspace = true
+lightai-runtime.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+ratatui.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

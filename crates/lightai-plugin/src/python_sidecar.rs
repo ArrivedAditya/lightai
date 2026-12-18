@@ -4,22 +4,28 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_stream::try_stream;
 use async_trait::async_trait;
-use lightai_config::{AdapterKind, BackendConfig, PluginManifest, SidecarSettings};
+use futures_util::stream::BoxStream;
+use futures_util::StreamExt;
+use lightai_config::{BackendConfig, PluginManifest, SidecarSettings};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use crate::{GenerateRequest, GenerateResponse, HealthStatus, ModelPlugin, PluginError};
+use crate::{
+    GenerateDelta, GenerateRequest, GenerateResponse, HealthStatus, ModelPlugin, PluginError,
+};
 
 /// Sidecar-backed plugin for SDKs that only exist in Python.
 pub struct PythonSidecarPlugin {
     manifest: PluginManifest,
     settings: SidecarSettings,
-    process: Mutex<Option<SidecarProcess>>,
+    process: Arc<Mutex<Option<SidecarProcess>>>,
 }
 
 impl PythonSidecarPlugin {
@@ -27,7 +33,7 @@ impl PythonSidecarPlugin {
         Self {
             manifest,
             settings,
-            process: Mutex::new(None),
+            process: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -54,40 +60,163 @@ impl ModelPlugin for PythonSidecarPlugin {
     }
 
     async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, PluginError> {
+        let mut stream = self.generate_stream(request).await?;
+        let mut content = String::new();
+        let mut final_response = None;
+        while let Some(item) = stream.next().await {
+            match item? {
+                GenerateDelta::Text(delta) => content.push_str(&delta),
+                GenerateDelta::Done(response) => final_response = Some(response),
+            }
+        }
+        Ok(final_response.unwrap_or_else(|| GenerateResponse::text(content)))
+    }
+
+    async fn generate_stream(
+        &self,
+        request: GenerateRequest,
+    ) -> Result<BoxStream<'static, Result<GenerateDelta, PluginError>>, PluginError> {
         if request.cancel.is_cancelled() {
             return Err(PluginError::Cancelled);
         }
+        let process = self.process.clone();
+        let settings = self.settings.clone();
+        let backend = self.manifest.backend.clone();
         let timeout = self.timeout();
-        let mut guard = self.process.lock().await;
-        if let Err(error) = self.ensure_process(&mut guard).await {
-            if let Some(mut process) = guard.take() {
-                process.terminate().await;
+        let cancel = request.cancel.clone();
+        let stream = try_stream! {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let started = Instant::now();
+            let mut guard = process.lock().await;
+            if guard.is_none() {
+                match SidecarProcess::spawn(&backend, &settings).await {
+                    Ok(spawned) => *guard = Some(spawned),
+                    Err(error) => Err(error)?,
+                }
             }
-            return Err(error);
-        }
-        let result = {
-            let process = guard.as_mut().expect("sidecar process was initialized");
-            tokio::time::timeout(timeout, process.generate(&request)).await
-        };
+            if !guard.as_ref().expect("sidecar was spawned").initialized {
+                let result = {
+                    let sidecar = guard.as_mut().expect("sidecar was spawned");
+                    tokio::time::timeout_at(deadline, sidecar.initialize())
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(PluginError::Backend(format!(
+                                "python sidecar timed out after {}s",
+                                timeout.as_secs()
+                            )))
+                        })
+                };
+                if let Err(error) = result {
+                    if let Some(mut process) = guard.take() {
+                        process.terminate().await;
+                    }
+                    Err(error)?;
+                }
+            }
 
-        match result {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => {
-                if let Some(mut process) = guard.take() {
-                    process.terminate().await;
+            let request_id = {
+                let sidecar = guard.as_mut().expect("sidecar was initialized");
+                sidecar.begin_generate(&request).await
+            };
+            let request_id = match request_id {
+                Ok(id) => id,
+                Err(error) => {
+                    if let Some(mut process) = guard.take() {
+                        process.terminate().await;
+                    }
+                    Err(error)?;
+                    unreachable!()
                 }
-                Err(error)
-            }
-            Err(_) => {
-                if let Some(mut process) = guard.take() {
-                    process.terminate().await;
+            };
+
+            let mut deltas = String::new();
+            loop {
+                let result = {
+                    let sidecar = guard.as_mut().expect("sidecar was initialized");
+                    tokio::select! {
+                        _ = cancel.cancelled() => Err(PluginError::Cancelled),
+                        outcome = tokio::time::timeout_at(
+                            deadline,
+                            sidecar.read_response(request_id, None),
+                        ) => match outcome {
+                            Ok(Ok(value)) => Ok(value),
+                            Ok(Err(error)) => Err(error),
+                            Err(_) => Err(PluginError::Backend(format!(
+                                "python sidecar timed out after {}s",
+                                timeout.as_secs()
+                            ))),
+                        },
+                    }
+                };
+                let response = match result {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if let Some(mut process) = guard.take() {
+                            process.terminate().await;
+                        }
+                        Err(error)?;
+                        unreachable!()
+                    }
+                };
+                if let Some(error) = response.get("error") {
+                    let error = PluginError::Sidecar(format!("generate failed: {error}"));
+                    if let Some(mut process) = guard.take() {
+                        process.terminate().await;
+                    }
+                    Err(error)?;
+                    unreachable!()
                 }
-                Err(PluginError::Backend(format!(
-                    "python sidecar timed out after {}s",
-                    timeout.as_secs()
-                )))
+                if response.get("event").and_then(Value::as_str) == Some("delta") {
+                    if let Some(delta) = response.get("delta").and_then(Value::as_str) {
+                        if !delta.is_empty() {
+                            deltas.push_str(delta);
+                            yield GenerateDelta::Text(delta.to_owned());
+                        }
+                    }
+                    continue;
+                }
+                if response.get("id").and_then(Value::as_u64) != Some(request_id) {
+                    continue;
+                }
+                let result = response.get("result").cloned().unwrap_or(Value::Null);
+                let content = result
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(deltas);
+                let tokens_in = result
+                    .pointer("/usage/tokens_in")
+                    .or_else(|| result.pointer("/usage/prompt_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let tokens_out = result
+                    .pointer("/usage/tokens_out")
+                    .or_else(|| result.pointer("/usage/completion_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| content.split_whitespace().count() as u64);
+                let label = guard
+                    .as_ref()
+                    .map(|sidecar| sidecar.label.clone())
+                    .unwrap_or_default();
+                let mut metadata = result
+                    .get("metadata")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if let Value::Object(map) = &mut metadata {
+                    map.entry("backend").or_insert(json!("python_sidecar"));
+                    map.insert("command".into(), json!(label));
+                }
+                yield GenerateDelta::Done(GenerateResponse {
+                    content,
+                    tokens_in,
+                    tokens_out,
+                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    metadata,
+                });
+                break;
             }
-        }
+        };
+        Ok(Box::pin(stream))
     }
 
     async fn health(&self) -> HealthStatus {
@@ -168,7 +297,7 @@ impl SidecarProcess {
         for (key, value) in &backend.env {
             process.env(key, value);
         }
-        if let Some(cwd) = &command.cwd {
+        if let Some(cwd) = command.cwd.as_ref().filter(|path| path.is_dir()) {
             process.current_dir(cwd);
         }
 
@@ -246,11 +375,9 @@ impl SidecarProcess {
         })
     }
 
-    async fn generate(
-        &mut self,
-        request: &GenerateRequest,
-    ) -> Result<GenerateResponse, PluginError> {
-        let started = Instant::now();
+    /// Write a `generate` request and return its request id. Callers read the
+    /// resulting delta events and final result with [`Self::read_response`].
+    async fn begin_generate(&mut self, request: &GenerateRequest) -> Result<u64, PluginError> {
         let messages: Vec<Value> = request
             .messages
             .iter()
@@ -276,49 +403,7 @@ impl SidecarProcess {
             }),
         );
         self.write(&payload).await?;
-
-        let mut deltas = String::new();
-        loop {
-            let response = self.read_response(id, Some(&request.cancel)).await?;
-            if let Some(error) = response.get("error") {
-                return Err(PluginError::Sidecar(format!("generate failed: {error}")));
-            }
-            if response.get("event").and_then(Value::as_str) == Some("delta") {
-                if let Some(delta) = response.get("delta").and_then(Value::as_str) {
-                    deltas.push_str(delta);
-                }
-                continue;
-            }
-            if response.get("id").and_then(Value::as_u64) != Some(id) {
-                continue;
-            }
-            let result = response.get("result").cloned().unwrap_or(Value::Null);
-            let content = result
-                .get("content")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or(deltas);
-            let tokens_in = result
-                .pointer("/usage/tokens_in")
-                .or_else(|| result.pointer("/usage/prompt_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let tokens_out = result
-                .pointer("/usage/tokens_out")
-                .or_else(|| result.pointer("/usage/completion_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| content.split_whitespace().count() as u64);
-            return Ok(GenerateResponse {
-                content,
-                tokens_in,
-                tokens_out,
-                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-                metadata: json!({
-                    "backend": "python_sidecar",
-                    "command": self.label,
-                }),
-            });
-        }
+        Ok(id)
     }
 
     fn next_request(&mut self, method: &str, params: Value) -> (u64, Value) {
@@ -404,14 +489,18 @@ pub fn resolve_command(
         .or_else(|| settings.project.clone())
         .or_else(|| env::var_os("LIGHTAI_PYTHON_PROJECT").map(PathBuf::from))
         .map(|path| expand_tilde(&path));
+    // `module` is the entry module that speaks the JSON-Lines protocol. The
+    // protocol host selects the concrete adapter from the backend config
+    // (`kind`, `entrypoint`, or a legacy adapter module path).
     let module = backend
         .module
         .clone()
-        .unwrap_or_else(|| match backend.kind {
-            AdapterKind::CactusSidecar => "lightai_sidecar.adapters.cactus".to_owned(),
-            _ => "lightai_sidecar".to_owned(),
-        });
+        .unwrap_or_else(|| "lightai_sidecar".to_owned());
     let extra_args = backend.args.clone();
+    let working_dir = backend
+        .cwd
+        .clone()
+        .or_else(|| project.as_ref().filter(|path| path.is_dir()).cloned());
 
     if let Some(command) = &backend.command {
         if let Some((program, args)) = command.split_first() {
@@ -421,7 +510,7 @@ pub fn resolve_command(
                 label: render_command(program, &full_args),
                 program: program.clone(),
                 args: full_args,
-                cwd: backend.cwd.clone().or_else(|| project.clone()),
+                cwd: working_dir,
                 project,
             });
         }
@@ -439,7 +528,7 @@ pub fn resolve_command(
             label: render_command(&python.to_string_lossy(), &args),
             program: python.to_string_lossy().into_owned(),
             args,
-            cwd: backend.cwd.clone().or_else(|| project.clone()),
+            cwd: working_dir.clone(),
             project,
         });
     }
@@ -453,7 +542,7 @@ pub fn resolve_command(
                 label: render_command(&venv_python.to_string_lossy(), &args),
                 program: venv_python.to_string_lossy().into_owned(),
                 args,
-                cwd: backend.cwd.clone().or_else(|| Some(project.clone())),
+                cwd: working_dir.clone().or_else(|| Some(project.clone())),
                 project: Some(project.clone()),
             });
         }
@@ -476,7 +565,7 @@ pub fn resolve_command(
             label: render_command(&settings.uv, &args),
             program: settings.uv.clone(),
             args,
-            cwd: backend.cwd.clone().or_else(|| project.clone()),
+            cwd: working_dir.clone(),
             project,
         });
     }
@@ -488,7 +577,7 @@ pub fn resolve_command(
             label: render_command("python3", &args),
             program: "python3".to_owned(),
             args,
-            cwd: backend.cwd.clone().or_else(|| project.clone()),
+            cwd: working_dir,
             project,
         });
     }
@@ -565,9 +654,16 @@ fn sidecar_config(backend: &BackendConfig) -> Value {
         "kind": backend.kind.as_str(),
         "module": backend.module,
         "entrypoint": backend.entrypoint,
+        "base_url": backend.base_url,
+        "model": backend.model,
+        "api_key": backend.api_key,
+        "timeout_seconds": backend.timeout_seconds,
         "cactus_weights": backend.cactus_weights,
         "cactus_mode": backend.cactus_mode,
         "max_new_tokens": backend.max_new_tokens,
+        "reasoning_effort": backend.reasoning_effort,
+        "thinking": backend.thinking,
+        "reasoning_budget": backend.reasoning_budget,
         "args": backend.args,
         "extra": backend.extra,
     })
@@ -576,6 +672,7 @@ fn sidecar_config(backend: &BackendConfig) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lightai_config::AdapterKind;
 
     fn backend() -> BackendConfig {
         BackendConfig {

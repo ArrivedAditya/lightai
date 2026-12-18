@@ -141,6 +141,9 @@ impl LegacyModule {
             cactus_weights: self.cactus_weights.clone(),
             cactus_mode: Some(self.cactus_mode.clone()),
             max_new_tokens: self.max_tokens,
+            reasoning_effort: None,
+            thinking: None,
+            reasoning_budget: None,
             extra: BTreeMap::new(),
         };
 

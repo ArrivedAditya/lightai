@@ -96,11 +96,27 @@ impl LightAi {
         cancel: CancellationToken,
     ) -> Result<(RunOutcome, Thread), LightAiError> {
         let mut thread = thread.unwrap_or_default();
-        thread.add_message(Role::User, prompt.into(), None, None);
         let outcome = self
-            .engine
-            .run_cancellable(&mut thread, overrides, events, cancel)
+            .chat_with_events_in_thread(&mut thread, prompt, overrides, events, cancel)
             .await?;
         Ok((outcome, thread))
+    }
+
+    /// Run over a borrowed Thread with a live event stream. The caller keeps
+    /// the Thread (and its traces) even if the run fails or is cancelled,
+    /// which the terminal UI relies on.
+    pub async fn chat_with_events_in_thread(
+        &self,
+        thread: &mut Thread,
+        prompt: impl Into<String>,
+        overrides: RunOverrides,
+        events: Option<UnboundedSender<EngineEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, LightAiError> {
+        thread.add_message(Role::User, prompt.into(), None, None);
+        self.engine
+            .run_cancellable(thread, overrides, events, cancel)
+            .await
+            .map_err(Into::into)
     }
 }

@@ -23,6 +23,9 @@ pub struct OpenAiCompatPlugin {
     api_key: Option<String>,
     max_tokens: Option<u32>,
     timeout_seconds: u64,
+    reasoning_effort: Option<String>,
+    thinking: Option<bool>,
+    reasoning_budget: Option<i64>,
 }
 
 impl OpenAiCompatPlugin {
@@ -47,6 +50,14 @@ impl OpenAiCompatPlugin {
             base_url: base_url.trim_end_matches('/').to_owned(),
             model,
             timeout_seconds,
+            reasoning_effort: backend
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|effort| !effort.is_empty())
+                .map(str::to_ascii_lowercase),
+            thinking: backend.thinking,
+            reasoning_budget: backend.reasoning_budget,
             client,
             manifest,
         })
@@ -89,6 +100,19 @@ impl OpenAiCompatPlugin {
         if !request.params.stop.is_empty() {
             payload.insert("stop".into(), json!(request.params.stop));
         }
+        if let Some(effort) = &self.reasoning_effort {
+            payload.insert("reasoning_effort".into(), json!(effort));
+        }
+        if let Some(thinking) = self.thinking {
+            payload.insert("thinking".into(), json!(thinking));
+            payload.insert(
+                "chat_template_kwargs".into(),
+                json!({"thinking": thinking, "enable_thinking": thinking}),
+            );
+        }
+        if let Some(budget) = self.reasoning_budget {
+            payload.insert("reasoning_budget".into(), json!(budget));
+        }
         Value::Object(payload)
     }
 
@@ -98,6 +122,23 @@ impl OpenAiCompatPlugin {
 
     fn models_url(&self) -> String {
         format!("{}/v1/models", self.base_url)
+    }
+
+    fn metadata(&self, reasoning: Option<&str>) -> Value {
+        let mut metadata = json!({
+            "backend": "openai_compat",
+            "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
+        });
+        if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
+            if let Value::Object(map) = &mut metadata {
+                map.insert(
+                    "reasoning_content".into(),
+                    Value::String(reasoning.to_owned()),
+                );
+            }
+        }
+        metadata
     }
 }
 
@@ -154,13 +195,17 @@ impl ModelPlugin for OpenAiCompatPlugin {
             .pointer("/usage/completion_tokens")
             .and_then(Value::as_u64)
             .unwrap_or_else(|| content.split_whitespace().count() as u64);
+        let reasoning = data
+            .pointer("/choices/0/message/reasoning_content")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty());
 
         Ok(GenerateResponse {
             content,
             tokens_in,
             tokens_out,
             latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-            metadata: json!({"backend": "openai_compat", "model": self.model}),
+            metadata: self.metadata(reasoning),
         })
     }
 
@@ -199,12 +244,14 @@ impl ModelPlugin for OpenAiCompatPlugin {
         }
 
         let model = self.model.clone();
+        let reasoning_effort = self.reasoning_effort.clone();
         let cancel = request.cancel.clone();
         let estimated_in = estimate_tokens(&request.messages);
         let mut bytes = response.bytes_stream();
         let stream = try_stream! {
             let mut buffer = String::new();
             let mut content = String::new();
+            let mut reasoning = String::new();
             let mut tokens_in = 0u64;
             let mut tokens_out = 0u64;
             let mut finished = false;
@@ -242,6 +289,12 @@ impl ModelPlugin for OpenAiCompatPlugin {
                             yield GenerateDelta::Text(delta.to_owned());
                         }
                     }
+                    if let Some(delta) = value
+                        .pointer("/choices/0/delta/reasoning_content")
+                        .and_then(Value::as_str)
+                    {
+                        reasoning.push_str(delta);
+                    }
                     if let Some(usage) = value.get("usage").and_then(Value::as_object) {
                         if let Some(value) = usage.get("prompt_tokens").and_then(Value::as_u64) {
                             tokens_in = value;
@@ -262,12 +315,22 @@ impl ModelPlugin for OpenAiCompatPlugin {
             if tokens_out == 0 {
                 tokens_out = content.split_whitespace().count() as u64;
             }
+            let mut metadata = json!({
+                "backend": "openai_compat",
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+            });
+            if !reasoning.is_empty() {
+                if let Value::Object(map) = &mut metadata {
+                    map.insert("reasoning_content".into(), Value::String(reasoning));
+                }
+            }
             yield GenerateDelta::Done(GenerateResponse {
                 content,
                 tokens_in,
                 tokens_out,
                 latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-                metadata: json!({"backend": "openai_compat", "model": model}),
+                metadata,
             });
         };
 
@@ -302,10 +365,15 @@ impl ModelPlugin for OpenAiCompatPlugin {
 }
 
 fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
+    if text.chars().count() <= max {
         text.to_owned()
     } else {
-        format!("{}…", &text[..max])
+        let cut = text
+            .char_indices()
+            .nth(max)
+            .map(|(index, _)| index)
+            .unwrap_or(text.len());
+        format!("{}…", &text[..cut])
     }
 }
 
@@ -320,5 +388,51 @@ mod tests {
             content: "one two three".into(),
         }];
         assert_eq!(estimate_tokens(&messages), 3);
+    }
+
+    #[test]
+    fn payload_includes_reasoning_controls() {
+        let mut manifest = PluginManifest::mock("rwkv", "unused");
+        manifest.backend.kind = lightai_config::AdapterKind::OpenAiCompat;
+        manifest.backend.base_url = Some("http://localhost:8081".into());
+        manifest.backend.model = Some("rwkv7-g1m".into());
+        manifest.backend.reasoning_effort = Some(" LOW ".into());
+        manifest.backend.thinking = Some(true);
+        manifest.backend.reasoning_budget = Some(256);
+        let plugin = OpenAiCompatPlugin::new(manifest).unwrap();
+        let request = GenerateRequest::new(vec![lightai_core::PromptMessage {
+            role: lightai_core::Role::User,
+            content: "hello".into(),
+        }]);
+        let payload = plugin.payload(&request);
+        assert_eq!(payload["reasoning_effort"], json!("low"));
+        assert_eq!(payload["thinking"], json!(true));
+        assert_eq!(
+            payload["chat_template_kwargs"],
+            json!({"thinking": true, "enable_thinking": true})
+        );
+        assert_eq!(payload["reasoning_budget"], json!(256));
+        assert_eq!(payload["model"], json!("rwkv7-g1m"));
+    }
+
+    #[test]
+    fn metadata_records_reasoning_content() {
+        let mut manifest = PluginManifest::mock("rwkv", "unused");
+        manifest.backend.kind = lightai_config::AdapterKind::OpenAiCompat;
+        manifest.backend.base_url = Some("http://localhost:8081".into());
+        manifest.backend.model = Some("rwkv7-g1m".into());
+        manifest.backend.reasoning_effort = Some("low".into());
+        let plugin = OpenAiCompatPlugin::new(manifest).unwrap();
+        let metadata = plugin.metadata(Some("short thought"));
+        assert_eq!(metadata["reasoning_content"], json!("short thought"));
+        assert_eq!(metadata["reasoning_effort"], json!("low"));
+        let metadata = plugin.metadata(None);
+        assert!(metadata.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn truncates_on_character_boundaries() {
+        assert_eq!(truncate("abcdef", 4), "abcd…");
+        assert_eq!(truncate("aéîöü", 3), "aéî…");
     }
 }

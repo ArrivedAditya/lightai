@@ -68,5 +68,26 @@ python3 -m lightai_sidecar
 ```
 
 The default adapter echoes the last message, which is useful for protocol tests.
-The Cactus adapter is selected by `kind = "cactus_sidecar"` or
-`entrypoint = "cactus"` and requires `cactus-compute` in the environment.
+
+### Built-in adapters
+
+- **Cactus / Needle 3**: selected by `kind = "cactus_sidecar"` or `entrypoint = "cactus"`.
+  Requires `cactus-compute` in your environment. Uses a stateless Cactus/Needle agent
+  (`cactus_mode = "complete"` or `"run"`), passes `max_new_tokens`, and forwards content or a
+  JSON envelope once for reflex escalation.
+- **RWKV-7 G1m**: selected by `kind = "rwkv_sidecar"` or `entrypoint = "rwkv"`. Requires the
+  official `openai` package (`uv add openai`). The adapter streams `/v1/chat/completions`,
+  normalizes `base_url` to end in `/v1`, calls `models.list()` for health, and forwards
+  `reasoning_effort`, `thinking`, `reasoning_budget`, and `chat_template_kwargs` through
+  `extra_body`. `reasoning_content` is returned in metadata; `content` stays clean (or is
+  stripped by the `strip_think` move plugin). Low reasoning mode uses
+  `reasoning_effort = "low"`.
+
+### Tests
+
+```bash
+python -m pytest sidecar/tests
+```
+
+The tests start a local fake OpenAI-compatible server for the RWKV adapter and use a fake
+`cactus` module for the Cactus adapter.

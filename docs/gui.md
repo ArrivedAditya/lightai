@@ -61,5 +61,6 @@ GPUI uses Wayland or X11 directly. A headless CI can build the crate; smoke test
 - `gpui` and `gpui_platform` are pinned to `=0.3.0` because GPUI is pre-1.0.
 - All GPUI API usage is confined to `lightai-gui`; the core crates remain headless and testable.
 - Engine events cross from Tokio to GPUI through `async_channel`; the UI task calls `cx.notify()`.
-- The GUI and CLI share `lightai-runtime`, so the same preset and prompt produce the same final
-  answer.
+- The GUI and CLI/TUI share `lightai-runtime`, so the same preset and prompt produce the same
+  final answer.
+- For terminals, use the Ratatui TUI documented in [docs/tui.md](tui.md).

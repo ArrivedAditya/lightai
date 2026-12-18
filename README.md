@@ -4,8 +4,8 @@ LightAI is a native Rust core for composing small language models into one syste
 Every model integration is a **plugin**, and plugins can run alone or together in an
 **ensemble** on a shared `Thread`.
 
-The desktop app is built with **GPUI** (no GTK shell). The same engine powers the CLI,
-the optional HTTP daemon, and the GUI.
+The desktop app is built with **GPUI** (no GTK shell). The terminal interface is built with
+**Ratatui**. The same engine powers the CLI/TUI, the optional HTTP daemon, and the GUI.
 
 ```
 stimulus
@@ -49,6 +49,14 @@ llama-server -m RWKV7-G1m-2.9B-Q4_K_M.gguf --port 8081 -c 65536
 cargo run -p lightai-cli -- run "Summarize this note." --ensemble coding-crew --trace
 ```
 
+Interact in a terminal with the Ratatui TUI (`chat` on a TTY, or `tui` explicitly):
+
+```bash
+cargo run -p lightai-cli -- chat --config lightai.toml
+cargo run -p lightai-cli -- chat --plain          # line-based fallback / pipes
+cargo run -p lightai-cli -- tui --ensemble rwkv-low-reasoning
+```
+
 Launch the desktop app with `cargo run -p lightai-gui -- --config lightai.toml`, or through
 the CLI once both binaries are built:
 
@@ -61,7 +69,8 @@ cargo run -p lightai-cli -- gui --config lightai.toml
 
 ```bash
 lightai run "<prompt>" [--config lightai.toml] [--ensemble ID] [--mode MODE] [--merge MERGE] [--plugin ID] [--trace]
-lightai chat [...]
+lightai chat [...] [--plain]
+lightai tui [...]
 lightai plugins list
 lightai plugins check
 lightai ensembles list
@@ -98,15 +107,20 @@ stages = ["process"]
 capabilities = ["reasoning", "long_context", "general"]
 
 [backend]
-kind = "openai_compat"
+kind = "rwkv_sidecar"        # uses the `openai` Python package in your environment
 base_url = "http://localhost:8081"
 model = "rwkv7-g1m"
 context_window = 65536
+reasoning_effort = "low"     # low reasoning mode: short thinking, faster answers
 
 [defaults]
 temperature = 0.7
 max_tokens = 2048
 ```
+
+`reasoning_effort` accepts `none`, `minimal`, `low`, `medium`, or `high`; `thinking` and
+`reasoning_budget` are also supported. Install the SDK in your own environment with
+`uv add openai` (for RWKV) or `uv add cactus-compute` (for Needle 3).
 
 User manifests load from `./plugins/*.toml` and `$XDG_CONFIG_HOME/lightai/plugins/*.toml`.
 Project manifests override user manifests with the same ID. See [docs/plugins.md](docs/plugins.md).
@@ -150,7 +164,8 @@ crates/
   lightai-config    TOML/YAML manifests, ensembles, migration
   lightai-plugin    plugin trait, registry, adapters
   lightai-engine    sense/reflex/process/move, modes, merges
-  lightai-runtime   facade used by CLI, daemon, and GUI
+  lightai-runtime   facade used by CLI, daemon, TUI, and GUI
+  lightai-tui       Ratatui terminal interface
   lightai-cli       `lightai` binary
   lightai-daemon    optional axum HTTP/SSE server
   lightai-gui       GPUI desktop app
@@ -179,6 +194,9 @@ cargo run -p lightai-cli -- migrate legacy/python/lightai.example.yaml --out mig
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python -m pytest sidecar/tests
+(cd legacy/python && PYTHONPATH=src python -m pytest)
 ```
 
+Terminal UI keys and slash commands are documented in [docs/tui.md](docs/tui.md).
 Architecture decisions are recorded in [`docs/adr/`](docs/adr).

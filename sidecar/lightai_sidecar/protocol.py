@@ -140,6 +140,10 @@ def build_adapter(config: dict[str, Any]) -> Any:
         from .adapters.cactus import CactusAdapter
 
         return CactusAdapter(config)
+    if kind == "rwkv_sidecar" or entrypoint == "rwkv" or module.endswith(".rwkv"):
+        from .adapters.rwkv import RwkvAdapter
+
+        return RwkvAdapter(config)
     if entrypoint:
         return EntrypointAdapter(entrypoint)
     return EchoAdapter()
