@@ -174,6 +174,7 @@ impl LegacyModule {
                 stop: Vec::new(),
             },
             ui: UiHints::default(),
+            source_path: None,
         }
     }
 }

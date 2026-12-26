@@ -152,6 +152,7 @@ pub struct ProjectConfig {
     pub plugins: Vec<PluginManifest>,
     pub ensembles: Vec<EnsembleFile>,
     pub graphs: Vec<GraphFile>,
+    pub plugin_dirs: Vec<PathBuf>,
     pub graph_dirs: Vec<PathBuf>,
     pub sidecar: SidecarSettings,
     pub base_dir: PathBuf,
@@ -292,11 +293,7 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), ConfigError> {
                     "plugin '{id}' uses openai_compat but has no base_url"
                 )));
             }
-            if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-                return Err(ConfigError::Validation(format!(
-                    "plugin '{id}' base_url must start with http:// or https://"
-                )));
-            }
+            validate_base_url(base_url).map_err(|error| prefixed_validation(id, error))?;
             if manifest
                 .backend
                 .model
@@ -314,6 +311,16 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), ConfigError> {
         | AdapterKind::CactusSidecar
         | AdapterKind::RwkvSidecar
         | AdapterKind::ParadeeSidecar => {
+            if manifest.backend.kind == AdapterKind::RwkvSidecar {
+                if let Some(base_url) = manifest
+                    .backend
+                    .base_url
+                    .as_deref()
+                    .filter(|url| !url.trim().is_empty())
+                {
+                    validate_base_url(base_url).map_err(|error| prefixed_validation(id, error))?;
+                }
+            }
             let has_module = manifest
                 .backend
                 .module
@@ -366,6 +373,113 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), ConfigError> {
     }
 
     Ok(())
+}
+
+fn prefixed_validation(id: &str, error: ConfigError) -> ConfigError {
+    match error {
+        ConfigError::Validation(message) => {
+            ConfigError::Validation(format!("plugin '{id}' {message}"))
+        }
+        other => other,
+    }
+}
+
+/// Validate a model endpoint URL and return it trimmed.
+pub fn validate_base_url(value: &str) -> Result<String, ConfigError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Validation("base_url cannot be empty".into()));
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            ConfigError::Validation("base_url must start with http:// or https://".into())
+        })?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(ConfigError::Validation(
+            "base_url must include a host after the scheme".into(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(ConfigError::Validation(
+            "base_url cannot contain whitespace or control characters".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Persist a plugin's `[backend].base_url` without disturbing comments or
+/// unrelated fields. Legacy manifests without a source file are written to the
+/// first configured plugin directory.
+pub fn persist_plugin_base_url(
+    manifest: &PluginManifest,
+    base_url: &str,
+    plugin_dirs: &[PathBuf],
+) -> Result<PathBuf, ConfigError> {
+    if !manifest.backend.kind.supports_base_url() {
+        return Err(ConfigError::Validation(format!(
+            "plugin '{}' uses '{}' which does not support base_url",
+            manifest.plugin.id,
+            manifest.backend.kind.as_str()
+        )));
+    }
+    let url = validate_base_url(base_url)?;
+    if let Some(path) = &manifest.source_path {
+        let text = read_file(path)?;
+        let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| {
+            ConfigError::Validation(format!(
+                "failed to parse TOML in {}: {error}",
+                path.display()
+            ))
+        })?;
+        let backend = document
+            .get_mut("backend")
+            .and_then(toml_edit::Item::as_table_mut)
+            .ok_or_else(|| {
+                ConfigError::Validation(format!("{} has no [backend] table", path.display()))
+            })?;
+        match backend.get_mut("base_url") {
+            Some(item) => {
+                let decor = item.as_value().map(|value| value.decor().clone());
+                let mut value = toml_edit::Value::from(url);
+                if let Some(decor) = decor {
+                    *value.decor_mut() = decor;
+                }
+                *item = toml_edit::Item::Value(value);
+            }
+            None => {
+                backend.insert("base_url", toml_edit::value(url));
+            }
+        }
+        fs::write(path, document.to_string()).map_err(|source| ConfigError::Write {
+            path: path.clone(),
+            source,
+        })?;
+        return Ok(path.clone());
+    }
+
+    let directory = plugin_dirs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("plugins"));
+    fs::create_dir_all(&directory).map_err(|source| ConfigError::Write {
+        path: directory.clone(),
+        source,
+    })?;
+    let path = directory.join(format!("{}.toml", safe_name(&manifest.plugin.id)));
+    let mut updated = manifest.clone();
+    updated.backend.base_url = Some(url);
+    updated.source_path = None;
+    let text = toml::to_string_pretty(&updated)?;
+    fs::write(&path, text).map_err(|source| ConfigError::Write {
+        path: path.clone(),
+        source,
+    })?;
+    Ok(path)
 }
 
 fn validate_ensemble(
@@ -449,7 +563,7 @@ fn validate_ensemble(
 pub fn load_project(path: impl AsRef<Path>) -> Result<ProjectConfig, ConfigError> {
     let mut project = load_project_local(path)?;
     if let Some(root) = user_config_root() {
-        let user_plugins = load_dir_if_present::<PluginManifest>(&root.join("plugins"))?;
+        let user_plugins = load_plugin_dir_if_present(&root.join("plugins"))?;
         let user_ensembles = load_dir_if_present::<EnsembleFile>(&root.join("ensembles"))?;
         merge_plugins(&mut project.plugins, user_plugins);
         merge_ensembles(&mut project.ensembles, user_ensembles);
@@ -499,6 +613,7 @@ fn load_legacy(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
         plugins: converted.plugins,
         ensembles: converted.ensembles,
         graphs: Vec::new(),
+        plugin_dirs: vec![parent_dir(path).join("plugins")],
         graph_dirs: vec![parent_dir(path).join("graphs")],
         sidecar: SidecarSettings::default(),
         base_dir: parent_dir(path),
@@ -528,11 +643,14 @@ fn load_toml(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
     let value = expand_toml(value);
 
     if value.get("plugin").is_some() {
-        let manifest: PluginManifest = value.try_into().map_err(|source| ConfigError::Decode {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let mut manifest: PluginManifest =
+            value.try_into().map_err(|source| ConfigError::Decode {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        manifest.source_path = Some(path.to_path_buf());
         let name = manifest.plugin.name.clone();
+        let plugin_dir = parent_dir(path);
         return Ok(ProjectConfig {
             name,
             default_ensemble: None,
@@ -541,9 +659,10 @@ fn load_toml(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
             plugins: vec![manifest],
             ensembles: Vec::new(),
             graphs: Vec::new(),
-            graph_dirs: vec![parent_dir(path).join("graphs")],
+            plugin_dirs: vec![plugin_dir.clone()],
+            graph_dirs: vec![plugin_dir.join("graphs")],
             sidecar: SidecarSettings::default(),
-            base_dir: parent_dir(path),
+            base_dir: plugin_dir,
             legacy: false,
         });
     }
@@ -554,7 +673,8 @@ fn load_toml(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
             source,
         })?;
         let base_dir = project_dir_for_ensemble(path);
-        let plugins = load_dir_if_present::<PluginManifest>(&base_dir.join("plugins"))?;
+        let plugin_dirs = vec![base_dir.join("plugins")];
+        let plugins = load_plugin_dir_if_present(&plugin_dirs[0])?;
         return Ok(ProjectConfig {
             name: ensemble.ensemble.name.clone(),
             default_ensemble: Some(ensemble.ensemble.id.clone()),
@@ -563,6 +683,7 @@ fn load_toml(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
             plugins,
             ensembles: vec![ensemble],
             graphs: Vec::new(),
+            plugin_dirs,
             graph_dirs: vec![base_dir.join("graphs")],
             sidecar: SidecarSettings::default(),
             base_dir,
@@ -585,10 +706,13 @@ fn load_toml(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
     let mut plugins = Vec::new();
     let mut ensembles = Vec::new();
     let mut graphs = Vec::new();
-    for dir in &file.plugin_dirs {
-        plugins.extend(load_dir_if_present::<PluginManifest>(&resolve(
-            &base_dir, dir,
-        ))?);
+    let plugin_dirs: Vec<PathBuf> = file
+        .plugin_dirs
+        .iter()
+        .map(|dir| resolve(&base_dir, dir))
+        .collect();
+    for dir in &plugin_dirs {
+        plugins.extend(load_plugin_dir_if_present(dir)?);
     }
     for manifest in &mut plugins {
         if let Some(project) = manifest.backend.project.take() {
@@ -617,6 +741,7 @@ fn load_toml(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
         plugins,
         ensembles,
         graphs,
+        plugin_dirs,
         graph_dirs,
         sidecar,
         base_dir,
@@ -690,6 +815,44 @@ where
             source,
         })?;
         values.push(value);
+    }
+    Ok(values)
+}
+
+fn load_plugin_dir_if_present(dir: &Path) -> Result<Vec<PluginManifest>, ConfigError> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|source| ConfigError::Read {
+            path: dir.to_path_buf(),
+            source,
+        })?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        })
+        .collect();
+    entries.sort();
+
+    let mut values = Vec::with_capacity(entries.len());
+    for path in entries {
+        let text = read_file(&path)?;
+        let value: toml::Value =
+            toml::from_str(&text).map_err(|source| ConfigError::TomlParse {
+                path: path.clone(),
+                source,
+            })?;
+        let value = expand_toml(value);
+        let mut manifest: PluginManifest =
+            value.try_into().map_err(|source| ConfigError::Decode {
+                path: path.clone(),
+                source,
+            })?;
+        manifest.source_path = Some(path);
+        values.push(manifest);
     }
     Ok(values)
 }
@@ -931,6 +1094,7 @@ mod tests {
             plugins: vec![manifest],
             graphs: Vec::new(),
             graph_dirs: vec![PathBuf::from("graphs")],
+            plugin_dirs: vec![PathBuf::from("plugins")],
             ensembles: vec![EnsembleFile {
                 ensemble: EnsembleMeta {
                     id: "bad".into(),
@@ -1026,5 +1190,142 @@ graph_dirs = ["custom/graphs"]
         let project = load_project_local(&report.config).unwrap();
         assert_eq!(project.plugins.len(), 5);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "lightai-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn tracks_plugin_source_paths_and_persists_base_url_without_clobbering() {
+        let root = temp_root("plugin-url");
+        let plugins_dir = root.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        let plugin_path = plugins_dir.join("local_llm.toml");
+        fs::write(
+            &plugin_path,
+            r#"# Keep this manifest comment.
+[plugin]
+id = "local_llm"
+name = "Local LLM"
+
+[backend]
+kind = "openai_compat"
+# Keep this endpoint comment.
+base_url = "http://localhost:8081" # trailing comment
+model = "local-model"
+timeout_seconds = 120
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("lightai.toml"),
+            "name = \"url-test\"\nplugin_dirs = [\"plugins\"]\n",
+        )
+        .unwrap();
+
+        let project = load_project_local(root.join("lightai.toml")).unwrap();
+        assert_eq!(project.plugin_dirs, vec![plugins_dir]);
+        assert_eq!(
+            project.plugins[0].source_path.as_deref(),
+            Some(plugin_path.as_path())
+        );
+
+        let path = persist_plugin_base_url(
+            &project.plugins[0],
+            "  https://models.example/v1  ",
+            &project.plugin_dirs,
+        )
+        .unwrap();
+        assert_eq!(path, plugin_path);
+        let text = fs::read_to_string(&plugin_path).unwrap();
+        assert!(text.contains("# Keep this manifest comment."));
+        assert!(text.contains("# Keep this endpoint comment."));
+        assert!(text.contains("base_url = \"https://models.example/v1\" # trailing comment"));
+        assert!(text.contains("model = \"local-model\""));
+        assert!(text.contains("timeout_seconds = 120"));
+        assert!(!text.contains("source_path"));
+
+        let reloaded = load_project_local(root.join("lightai.toml")).unwrap();
+        assert_eq!(
+            reloaded.plugins[0].backend.base_url.as_deref(),
+            Some("https://models.example/v1")
+        );
+
+        let before = fs::read_to_string(&plugin_path).unwrap();
+        assert!(persist_plugin_base_url(
+            &reloaded.plugins[0],
+            "ftp://invalid.example",
+            &reloaded.plugin_dirs
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(&plugin_path).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persists_url_for_manifest_without_source_and_activates_supported_kinds() {
+        let root = temp_root("plugin-url-fallback");
+        let plugins_dir = root.join("plugins");
+        let manifest: PluginManifest = toml::from_str(
+            r#"[plugin]
+id = "sourceless"
+name = "Sourceless"
+
+[backend]
+kind = "rwkv_sidecar"
+model = "rwkv7"
+"#,
+        )
+        .unwrap();
+        assert!(manifest.source_path.is_none());
+
+        assert!(
+            persist_plugin_base_url(&manifest, "http://", std::slice::from_ref(&plugins_dir))
+                .is_err()
+        );
+        let path = persist_plugin_base_url(
+            &manifest,
+            "http://localhost:9090/v1",
+            std::slice::from_ref(&plugins_dir),
+        )
+        .unwrap();
+        assert_eq!(path, plugins_dir.join("sourceless.toml"));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("base_url = \"http://localhost:9090/v1\""));
+        assert!(!text.contains("source_path"));
+
+        let manifest: PluginManifest = toml::from_str(&text).unwrap();
+        assert_eq!(
+            manifest.backend.base_url.as_deref(),
+            Some("http://localhost:9090/v1")
+        );
+
+        let mock = PluginManifest::mock("mock", "Mock");
+        assert!(persist_plugin_base_url(&mock, "http://localhost:8081", &[plugins_dir]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn validates_base_url_schemes_and_hosts() {
+        assert_eq!(
+            validate_base_url(" http://localhost:8081/v1 ").unwrap(),
+            "http://localhost:8081/v1"
+        );
+        assert!(validate_base_url("https://models.example").is_ok());
+        assert!(validate_base_url("").is_err());
+        assert!(validate_base_url("localhost:8081").is_err());
+        assert!(validate_base_url("http://").is_err());
+        assert!(validate_base_url("http:///v1").is_err());
+        assert!(validate_base_url("http://local host:8081").is_err());
     }
 }

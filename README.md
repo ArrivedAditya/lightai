@@ -17,6 +17,8 @@ stimulus
 ## Requirements
 
 - Rust 1.85+ (the workspace pins stable in `rust-toolchain.toml`).
+- On Linux, the GUI needs Wayland/X11 development headers and `libasound2-dev` for native audio
+  playback; see [docs/gui.md](docs/gui.md#linux-dependencies).
 
 Python is **not** bundled. Plugins that need Python use the user's own `uv` project and
 environment; see [sidecar/README.md](sidecar/README.md).
@@ -49,8 +51,9 @@ cargo run -p lightai-cli -- chat --config lightai.toml
 
 Launch the desktop app with `cargo run -p lightai-gui -- --config lightai.toml`, or through
 the CLI once both binaries are built. In the GUI, click a plugin in the library to place a
-node, wire its ports to other plugins or a Combine node, save the graph under `graphs/`, and
-run it from the composer:
+node, wire its ports to other plugins or a Combine node, edit model URLs in the inspector,
+save the graph under `graphs/`, and run it from the composer (generated audio such as Paradee
+`.wav` files plays automatically):
 
 ```bash
 cargo build -p lightai-gui

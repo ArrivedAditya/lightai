@@ -1,10 +1,11 @@
 //! GPUI desktop shell. All GPUI API usage is confined to this crate.
 
+mod audio;
 mod graph_canvas;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -22,13 +23,15 @@ use graph_canvas::{
     PORT_HIT_RADIUS_PX, PORT_SNAP_RADIUS_PX,
 };
 use lightai_config::graph::CONTEXT_PORT;
-use lightai_config::{GraphFile, GraphNode};
+use lightai_config::{persist_plugin_base_url, GraphEdge, GraphFile, GraphNode, PluginManifest};
 use lightai_core::{MergeStrategy, Thread};
 use lightai_engine::{EngineEvent, RunOutcome};
 use lightai_runtime::LightAi;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
+
+use audio::AudioPlayback;
 
 // Dark, neutral graphite palette with a warm bronze accent. The window root is
 // pure black; none of the surfaces use slate/navy/blue.
@@ -59,6 +62,7 @@ struct PluginInfo {
     name: String,
     enabled: bool,
     kind: String,
+    manifest: PluginManifest,
 }
 
 #[derive(Debug, Clone)]
@@ -74,12 +78,20 @@ struct LivePane {
 }
 
 #[derive(Debug, Clone)]
+struct DetachedWire {
+    index: usize,
+    edge: GraphEdge,
+    was_dirty: bool,
+}
+
+#[derive(Debug, Clone)]
 struct WireState {
     origin: PortRef,
     start: [f32; 2],
     cursor: [f32; 2],
     dragging: bool,
     target: Option<PortRef>,
+    detached: Option<DetachedWire>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +121,7 @@ enum UiEvent {
     Finished(Box<RunOutcome>, Thread),
     Failed(String, Thread),
     Health(Vec<(String, String)>, BTreeMap<String, String>),
+    AudioFailed(String),
 }
 
 struct LightAiApp {
@@ -119,6 +132,7 @@ struct LightAiApp {
     health: BTreeMap<String, String>,
     saved_graphs: Vec<GraphFile>,
     graph_dirs: Vec<PathBuf>,
+    plugin_dirs: Vec<PathBuf>,
     graph: GraphFile,
     graph_path: Option<PathBuf>,
     graph_dirty: bool,
@@ -137,6 +151,10 @@ struct LightAiApp {
     live: BTreeMap<String, LivePane>,
     input: String,
     input_focus: FocusHandle,
+    url_edit: String,
+    url_edit_plugin: Option<String>,
+    url_focus: FocusHandle,
+    audio: AudioPlayback,
     status: String,
     error: Option<String>,
     running: bool,
@@ -161,6 +179,7 @@ impl LightAiApp {
             health: BTreeMap::new(),
             saved_graphs: Vec::new(),
             graph_dirs: Vec::new(),
+            plugin_dirs: Vec::new(),
             graph: GraphFile::new("graph-1", "Graph 1"),
             graph_path: None,
             graph_dirty: false,
@@ -179,6 +198,10 @@ impl LightAiApp {
             live: BTreeMap::new(),
             input: String::new(),
             input_focus: cx.focus_handle(),
+            url_edit: String::new(),
+            url_edit_plugin: None,
+            url_focus: cx.focus_handle(),
+            audio: AudioPlayback::default(),
             status: "loading configuration".into(),
             error: None,
             running: false,
@@ -206,10 +229,21 @@ impl LightAiApp {
     }
 
     fn load_config(&mut self, cx: &mut Context<Self>) {
+        self.load_config_inner(false, cx);
+    }
+
+    /// Reload the runtime after a config/runtime change while keeping the
+    /// current graph (including unsaved edits), selection, and viewport.
+    fn reload_config(&mut self, cx: &mut Context<Self>) {
+        self.load_config_inner(true, cx);
+    }
+
+    fn load_config_inner(&mut self, preserve_editing: bool, cx: &mut Context<Self>) {
         if self.running {
             self.cancel.cancel();
             self.running = false;
         }
+        self.audio.stop();
         self.live.clear();
         let previous_id = self.graph.graph.id.clone();
         match LightAi::from_config(&self.config_path) {
@@ -218,43 +252,60 @@ impl LightAiApp {
                 self.plugins = ai
                     .plugins()
                     .into_iter()
-                    .map(|manifest| PluginInfo {
-                        id: manifest.plugin.id.clone(),
-                        name: names
+                    .map(|manifest| {
+                        let name = names
                             .get(&manifest.plugin.id)
                             .cloned()
-                            .unwrap_or(manifest.plugin.name),
-                        enabled: manifest.plugin.enabled,
-                        kind: manifest.backend.kind.as_str().to_owned(),
+                            .unwrap_or_else(|| manifest.plugin.name.clone());
+                        PluginInfo {
+                            id: manifest.plugin.id.clone(),
+                            name,
+                            enabled: manifest.plugin.enabled,
+                            kind: manifest.backend.kind.as_str().to_owned(),
+                            manifest,
+                        }
                     })
                     .collect();
                 self.saved_graphs = ai.project.graphs.clone();
                 self.graph_dirs = ai.project.graph_dirs.clone();
-                if let Some(saved) = self
-                    .saved_graphs
-                    .iter()
-                    .find(|graph| graph.graph.id == previous_id)
-                    .cloned()
-                {
-                    self.graph_path = saved
-                        .source_path
-                        .clone()
-                        .or_else(|| Some(self.graph_file_path(&saved.graph.id)));
-                    self.graph = saved;
-                    self.graph_dirty = false;
-                } else if let Some(saved) = self.saved_graphs.first().cloned() {
-                    self.graph_path = saved
-                        .source_path
-                        .clone()
-                        .or_else(|| Some(self.graph_file_path(&saved.graph.id)));
-                    self.graph = saved;
-                    self.graph_dirty = false;
-                } else if self.graph_path.is_none() {
-                    self.graph = GraphFile::new(self.next_graph_id(), "Graph 1");
+                self.plugin_dirs = ai.project.plugin_dirs.clone();
+                if preserve_editing {
+                    if self
+                        .selected_node
+                        .as_ref()
+                        .is_some_and(|id| self.graph.node(id).is_none())
+                    {
+                        self.selected_node = None;
+                    }
+                } else {
+                    if let Some(saved) = self
+                        .saved_graphs
+                        .iter()
+                        .find(|graph| graph.graph.id == previous_id)
+                        .cloned()
+                    {
+                        self.graph_path = saved
+                            .source_path
+                            .clone()
+                            .or_else(|| Some(self.graph_file_path(&saved.graph.id)));
+                        self.graph = saved;
+                        self.graph_dirty = false;
+                    } else if let Some(saved) = self.saved_graphs.first().cloned() {
+                        self.graph_path = saved
+                            .source_path
+                            .clone()
+                            .or_else(|| Some(self.graph_file_path(&saved.graph.id)));
+                        self.graph = saved;
+                        self.graph_dirty = false;
+                    } else if self.graph_path.is_none() {
+                        self.graph = GraphFile::new(self.next_graph_id(), "Graph 1");
+                    }
+                    self.selected_node = None;
+                    self.viewport = Viewport::default();
+                    self.pending_fit = true;
                 }
-                self.selected_node = None;
-                self.viewport = Viewport::default();
-                self.pending_fit = true;
+                self.url_edit.clear();
+                self.url_edit_plugin = None;
                 self.reset_canvas_state();
                 self.health.clear();
                 let ai = Arc::new(RwLock::new(ai));
@@ -264,15 +315,120 @@ impl LightAiApp {
                 self.spawn_health_check(ai);
             }
             Err(error) => {
-                self.ai = None;
-                self.plugins.clear();
-                self.saved_graphs.clear();
-                self.graph_dirs.clear();
-                self.status = "configuration error".into();
-                self.error = Some(error.to_string());
+                if preserve_editing && self.ai.is_some() {
+                    self.status = "configuration error".into();
+                    self.error = Some(error.to_string());
+                } else {
+                    self.ai = None;
+                    self.plugins.clear();
+                    self.saved_graphs.clear();
+                    self.graph_dirs.clear();
+                    self.plugin_dirs.clear();
+                    self.status = "configuration error".into();
+                    self.error = Some(error.to_string());
+                }
             }
         }
         cx.notify();
+    }
+
+    fn plugin_by_id(&self, id: &str) -> Option<&PluginInfo> {
+        self.plugins.iter().find(|plugin| plugin.id == id)
+    }
+
+    fn current_plugin_url(&self, plugin_id: &str) -> String {
+        self.plugin_by_id(plugin_id)
+            .and_then(|plugin| plugin.manifest.backend.base_url.clone())
+            .unwrap_or_default()
+    }
+
+    fn url_edit_text(&self, plugin_id: &str) -> String {
+        if self.url_edit_plugin.as_deref() == Some(plugin_id) {
+            self.url_edit.clone()
+        } else {
+            self.current_plugin_url(plugin_id)
+        }
+    }
+
+    fn sync_url_editor(&mut self, plugin_id: &str) {
+        if self.url_edit_plugin.as_deref() != Some(plugin_id) {
+            self.url_edit = self.current_plugin_url(plugin_id);
+            self.url_edit_plugin = Some(plugin_id.to_owned());
+        }
+    }
+
+    fn save_plugin_url(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let Some(plugin) = self.plugin_by_id(plugin_id).cloned() else {
+            self.error = Some(format!("plugin '{plugin_id}' is not loaded"));
+            cx.notify();
+            return;
+        };
+        let draft = if self.url_edit_plugin.as_deref() == Some(plugin_id) {
+            self.url_edit.clone()
+        } else {
+            self.current_plugin_url(plugin_id)
+        };
+        match persist_plugin_base_url(&plugin.manifest, &draft, &self.plugin_dirs) {
+            Ok(path) => {
+                self.reload_config(cx);
+                if self.ai.is_some() {
+                    self.status = format!("saved model URL · {}", path.display());
+                }
+            }
+            Err(error) => {
+                self.error = Some(format!("failed to save model URL: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_url_key(&mut self, plugin_id: &str, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        self.sync_url_editor(plugin_id);
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.control || keystroke.modifiers.platform {
+            match keystroke.key.as_str() {
+                "enter" => self.save_plugin_url(plugin_id, cx),
+                "u" => {
+                    self.url_edit.clear();
+                    cx.notify();
+                }
+                "w" => {
+                    while let Some(ch) = self.url_edit.pop() {
+                        if ch.is_whitespace() {
+                            break;
+                        }
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match keystroke.key.as_str() {
+            "enter" => self.save_plugin_url(plugin_id, cx),
+            "escape" => {
+                self.url_edit_plugin = None;
+                self.url_edit.clear();
+                cx.notify();
+            }
+            "backspace" | "delete" => {
+                self.url_edit.pop();
+                cx.notify();
+            }
+            "space" => {
+                self.url_edit.push(' ');
+                cx.notify();
+            }
+            "tab" => {}
+            _ => {
+                if let Some(text) = &keystroke.key_char {
+                    if !text.is_empty() {
+                        self.url_edit.push_str(text);
+                        cx.notify();
+                    }
+                }
+            }
+        }
     }
 
     fn spawn_health_check(&self, ai: Arc<RwLock<LightAi>>) {
@@ -523,26 +679,71 @@ impl LightAiApp {
         cx.notify();
     }
 
-    fn disconnect_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected_node.clone() else {
-            return;
-        };
-        let before = self.graph.edges.len();
-        self.graph
-            .edges
-            .retain(|edge| edge.from != id && edge.to != id);
-        if before != self.graph.edges.len() {
-            self.graph_dirty = true;
-            self.error = None;
-            cx.notify();
-        }
+    fn restore_detached(&mut self, detached: DetachedWire) {
+        self.graph.restore_edge(detached.index, detached.edge);
+        self.graph_dirty = detached.was_dirty;
     }
 
-    fn remove_edge(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.graph.edges.len() {
-            self.graph.edges.remove(index);
+    /// Cancel the active canvas interaction. A detached connection is restored
+    /// to its original edge and position. Returns whether anything was active.
+    fn cancel_interaction(&mut self) -> bool {
+        let was_active = !matches!(self.interaction, Interaction::Idle);
+        let detached = match &self.interaction {
+            Interaction::Wire(wire) | Interaction::Pending(wire) => wire.detached.clone(),
+            _ => None,
+        };
+        if let Some(detached) = detached {
+            self.restore_detached(detached);
+        }
+        self.interaction = Interaction::Idle;
+        self.hover_port = None;
+        self.hover_node = None;
+        was_active
+    }
+
+    /// Finish a dragged wire at the current pointer position. A wire detached
+    /// from an input reconnects when dropped on an input, stays untouched when
+    /// returned to its original input, and is removed on an empty drop.
+    fn finish_wire(&mut self, wire: WireState, local: Option<[f32; 2]>, cx: &mut Context<Self>) {
+        let target = local.and_then(|point| {
+            snap_target(
+                &self.graph,
+                &self.viewport,
+                &wire.origin,
+                point,
+                PORT_SNAP_RADIUS_PX,
+            )
+        });
+        self.interaction = Interaction::Idle;
+        self.hover_port = None;
+        self.hover_node = None;
+        if let Some(detached) = wire.detached {
+            if let Some(target) = target {
+                if target.direction == PortDirection::Input
+                    && target.node_id == detached.edge.to
+                    && target.name == detached.edge.to_port
+                {
+                    self.restore_detached(detached);
+                    self.error = None;
+                    cx.notify();
+                    return;
+                }
+                if self.connect_ports(wire.origin, target, cx) {
+                    return;
+                }
+                self.restore_detached(detached);
+                cx.notify();
+                return;
+            }
             self.graph_dirty = true;
             self.error = None;
+            self.status = "removed wire".into();
+            cx.notify();
+            return;
+        }
+        if let Some(target) = target {
+            self.connect_ports(wire.origin, target, cx);
+        } else {
             cx.notify();
         }
     }
@@ -554,7 +755,7 @@ impl LightAiApp {
         self.space_held = false;
     }
 
-    fn connect_ports(&mut self, first: PortRef, second: PortRef, cx: &mut Context<Self>) {
+    fn connect_ports(&mut self, first: PortRef, second: PortRef, cx: &mut Context<Self>) -> bool {
         let (from, to) = match (first.direction, second.direction) {
             (PortDirection::Output, PortDirection::Input) => (first, second),
             (PortDirection::Input, PortDirection::Output) => (second, first),
@@ -563,24 +764,27 @@ impl LightAiApp {
                 self.interaction = Interaction::Idle;
                 self.hover_port = None;
                 cx.notify();
-                return;
+                return false;
             }
         };
         self.interaction = Interaction::Idle;
         self.hover_port = None;
         self.hover_node = None;
-        match self.graph.connect(&from.node_id, &to.node_id, &to.name) {
+        let connected = match self.graph.connect(&from.node_id, &to.node_id, &to.name) {
             Ok(()) => {
                 self.graph_dirty = true;
                 self.error = None;
                 self.selected_node = Some(to.node_id.clone());
                 self.status = format!("connected {} → {}", from.node_id, to.node_id);
+                true
             }
             Err(error) => {
                 self.error = Some(error);
+                false
             }
-        }
+        };
         cx.notify();
+        connected
     }
 
     fn canvas_size(&self) -> Option<[f32; 2]> {
@@ -704,6 +908,7 @@ impl LightAiApp {
                         cursor: local,
                         dragging: false,
                         target: None,
+                        detached: None,
                     });
                     self.error = None;
                 } else {
@@ -722,12 +927,39 @@ impl LightAiApp {
             self.hover_port = Some(port.clone());
             self.hover_node = None;
             self.error = None;
+            if port.direction == PortDirection::Input {
+                if let Some((index, edge)) =
+                    self.graph.detach_latest_incoming(&port.node_id, &port.name)
+                {
+                    let detached = DetachedWire {
+                        index,
+                        edge: edge.clone(),
+                        was_dirty: self.graph_dirty,
+                    };
+                    let origin = PortRef::new(
+                        edge.from.clone(),
+                        PortDirection::Output,
+                        edge.from_port.clone(),
+                    );
+                    self.interaction = Interaction::Wire(WireState {
+                        origin,
+                        start: local,
+                        cursor: local,
+                        dragging: false,
+                        target: None,
+                        detached: Some(detached),
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
             self.interaction = Interaction::Wire(WireState {
                 start: local,
                 cursor: local,
                 dragging: false,
                 target: None,
                 origin: port,
+                detached: None,
             });
             cx.notify();
             return;
@@ -758,10 +990,17 @@ impl LightAiApp {
         match self.interaction.clone() {
             Interaction::Wire(mut wire) => {
                 if event.pressed_button != Some(MouseButton::Left) {
-                    self.interaction = Interaction::Idle;
-                    self.hover_port = None;
-                    self.hover_node = None;
-                    cx.notify();
+                    if wire.dragging {
+                        self.finish_wire(wire, Some(local), cx);
+                    } else {
+                        if let Some(detached) = wire.detached {
+                            self.restore_detached(detached);
+                        }
+                        self.interaction = Interaction::Idle;
+                        self.hover_port = None;
+                        self.hover_node = None;
+                        cx.notify();
+                    }
                     return;
                 }
                 if !wire.dragging {
@@ -872,23 +1111,13 @@ impl LightAiApp {
         match self.interaction.clone() {
             Interaction::Wire(wire) => {
                 if wire.dragging {
-                    let target = local.and_then(|point| {
-                        snap_target(
-                            &self.graph,
-                            &self.viewport,
-                            &wire.origin,
-                            point,
-                            PORT_SNAP_RADIUS_PX,
-                        )
-                    });
+                    self.finish_wire(wire, local, cx);
+                } else if let Some(detached) = wire.detached {
+                    self.restore_detached(detached);
                     self.interaction = Interaction::Idle;
                     self.hover_port = None;
                     self.hover_node = None;
-                    if let Some(target) = target {
-                        self.connect_ports(wire.origin, target, cx);
-                    } else {
-                        cx.notify();
-                    }
+                    cx.notify();
                 } else {
                     let cursor = local.unwrap_or(wire.cursor);
                     self.interaction = Interaction::Pending(WireState {
@@ -897,6 +1126,7 @@ impl LightAiApp {
                         cursor,
                         dragging: false,
                         target: None,
+                        detached: None,
                     });
                     self.hover_port = None;
                     self.hover_node = None;
@@ -920,19 +1150,34 @@ impl LightAiApp {
     }
 
     fn handle_canvas_mouse_up_out(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        let active = match &self.interaction {
-            Interaction::Wire(_) | Interaction::NodeDrag { .. } => {
-                event.button == MouseButton::Left
+        match self.interaction.clone() {
+            Interaction::Wire(wire) if event.button == MouseButton::Left => {
+                if wire.dragging {
+                    let local = self.canvas_local(event.position);
+                    self.finish_wire(wire, local, cx);
+                } else {
+                    if let Some(detached) = wire.detached {
+                        self.restore_detached(detached);
+                    }
+                    self.interaction = Interaction::Idle;
+                    self.hover_port = None;
+                    self.hover_node = None;
+                    cx.notify();
+                }
             }
-            Interaction::Pending(_) => event.button == MouseButton::Left,
-            Interaction::Pan { button, .. } => *button == event.button,
-            Interaction::Idle => false,
-        };
-        if active {
-            self.interaction = Interaction::Idle;
-            self.hover_port = None;
-            self.hover_node = None;
-            cx.notify();
+            Interaction::Pending(_) | Interaction::NodeDrag { .. }
+                if event.button == MouseButton::Left =>
+            {
+                self.cancel_interaction();
+                cx.notify();
+            }
+            Interaction::Pan { button, .. } if button == event.button => {
+                self.interaction = Interaction::Idle;
+                self.hover_port = None;
+                self.hover_node = None;
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -1002,10 +1247,7 @@ impl LightAiApp {
         }
         match key {
             "escape" => {
-                if !matches!(self.interaction, Interaction::Idle) {
-                    self.interaction = Interaction::Idle;
-                    self.hover_port = None;
-                    self.hover_node = None;
+                if self.cancel_interaction() {
                     cx.notify();
                 } else if self.running {
                     self.cancel_run(cx);
@@ -1022,7 +1264,7 @@ impl LightAiApp {
             "=" | "+" | "plus" => self.zoom_center(1.25, cx),
             "-" | "_" | "minus" => self.zoom_center(0.8, cx),
             "0" => self.reset_zoom(cx),
-            "delete" if self.selected_node.is_some() => {
+            "delete" | "backspace" if self.selected_node.is_some() => {
                 self.delete_selected(cx);
             }
             _ => {}
@@ -1057,6 +1299,7 @@ impl LightAiApp {
             return;
         }
 
+        self.audio.stop();
         self.input.clear();
         self.messages.push(ChatLine {
             role: "user".into(),
@@ -1103,7 +1346,28 @@ impl LightAiApp {
         cx.notify();
     }
 
+    fn play_audio(&mut self, audio_path: &str, cx: &mut Context<Self>) {
+        if audio_path.trim().is_empty() {
+            return;
+        }
+        self.audio.stop();
+        let path = Path::new(audio_path);
+        let sender = self.ui_tx.clone();
+        match AudioPlayback::start(path, move |error| {
+            let _ = sender.send(UiEvent::AudioFailed(error));
+        }) {
+            Ok(playback) => {
+                self.audio = playback;
+            }
+            Err(error) => {
+                self.error = Some(format!("audio playback failed: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
     fn cancel_run(&mut self, cx: &mut Context<Self>) {
+        self.audio.stop();
         if self.running {
             self.cancel.cancel();
             self.status = "cancelling".into();
@@ -1118,13 +1382,14 @@ impl LightAiApp {
                 self.running = false;
                 self.status = "ready".into();
                 self.thread = Some(thread);
-                let mut text = outcome.response.content;
-                if let Some(audio_path) = outcome
+                let mut text = outcome.response.content.clone();
+                let audio_path = outcome
                     .response
                     .metadata
                     .get("audio_path")
                     .and_then(|value| value.as_str())
-                {
+                    .map(ToOwned::to_owned);
+                if let Some(audio_path) = &audio_path {
                     text.push_str(&format!("\n\n[audio: {audio_path}]"));
                 }
                 if let Some(line) = self
@@ -1134,6 +1399,9 @@ impl LightAiApp {
                     .find(|line| line.role == "assistant")
                 {
                     line.content = text;
+                }
+                if let Some(audio_path) = audio_path {
+                    self.play_audio(&audio_path, cx);
                 }
             }
             UiEvent::Failed(error, thread) => {
@@ -1164,6 +1432,9 @@ impl LightAiApp {
                 if !self.running && self.status == "checking health…" {
                     self.status = "ready".into();
                 }
+            }
+            UiEvent::AudioFailed(error) => {
+                self.error = Some(format!("audio playback failed: {error}"));
             }
         }
         cx.notify();
@@ -1617,7 +1888,7 @@ impl LightAiApp {
             )
     }
 
-    fn render_node_inspector(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_node_inspector(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let id = self.selected_node.clone()?;
         let node = self.graph.node(&id)?.clone();
         let title = match &node {
@@ -1630,40 +1901,16 @@ impl LightAiApp {
                 format!("Combine · {}", merge_label(*strategy))
             }
         };
-        let mut actions = div().flex().items_center().gap_1();
-        let fixed = matches!(node, GraphNode::Input { .. } | GraphNode::Result { .. });
-        if !fixed {
-            actions = actions.child(
-                div()
-                    .id("node-delete")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(rgb(SURFACE))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(TEXT))
-                    .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx)))
-                    .child("Delete node"),
-            );
-        }
-        actions = actions.child(
-            div()
-                .id("node-unwire")
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .bg(rgb(SURFACE))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .text_xs()
-                .text_color(rgb(TEXT))
-                .on_click(cx.listener(|this, _, _, cx| this.disconnect_selected(cx)))
-                .child("Remove wires"),
-        );
+        let plugin_id_for_url = match &node {
+            GraphNode::Plugin { plugin_id, .. }
+                if self
+                    .plugin_by_id(plugin_id)
+                    .is_some_and(|plugin| plugin.manifest.backend.kind.supports_base_url()) =>
+            {
+                Some(plugin_id.clone())
+            }
+            _ => None,
+        };
 
         let mut row = div()
             .flex()
@@ -1674,14 +1921,7 @@ impl LightAiApp {
             .bg(rgb(PANEL_ALT))
             .border_t_1()
             .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(title))
-                    .child(actions),
-            );
+            .child(div().text_xs().text_color(rgb(MUTED)).child(title));
 
         if let GraphNode::Combine {
             strategy,
@@ -1784,7 +2024,106 @@ impl LightAiApp {
                     .child(node_hint(&node)),
             );
         }
+        if let Some(plugin_id) = plugin_id_for_url {
+            row = row.child(self.render_url_editor(&plugin_id, window, cx));
+        }
         Some(row)
+    }
+
+    fn render_url_editor(&self, plugin_id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
+        let text = self.url_edit_text(plugin_id);
+        let focused = self.url_focus.is_focused(window);
+        let mouse_plugin = plugin_id.to_owned();
+        let key_plugin = plugin_id.to_owned();
+        let save_plugin = plugin_id.to_owned();
+        let placeholder = text.is_empty();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_1()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Model URL (http:// or https://)"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("model-url-input")
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(SURFACE))
+                            .border_1()
+                            .border_color(rgb(if focused { ACCENT } else { BORDER }))
+                            .track_focus(&self.url_focus)
+                            .focusable()
+                            .cursor(CursorStyle::IBeam)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.sync_url_editor(&mouse_plugin);
+                                    window.focus(&this.url_focus, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                this.handle_url_key(&key_plugin, event, cx);
+                            }))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(rgb(if placeholder { 0x6f6f6f } else { TEXT }))
+                                    .child(if placeholder {
+                                        "http://localhost:8081".to_owned()
+                                    } else {
+                                        text
+                                    }),
+                            )
+                            .child(div().w(px(2.)).h(px(14.)).bg(rgb(if focused {
+                                ACCENT
+                            } else {
+                                0x000000
+                            }))),
+                    )
+                    .child(
+                        div()
+                            .id("model-url-save")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(rgb(ACCENT))
+                            .text_xs()
+                            .text_color(rgb(0x16100a))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.save_plugin_url(&save_plugin, cx);
+                            }))
+                            .child("Save URL"),
+                    ),
+            )
+            .child(
+                div().text_xs().text_color(rgb(MUTED)).child(
+                    "Pressing Save URL persists [backend].base_url and reloads model health.",
+                ),
+            )
     }
 
     fn render_node(&self, node: GraphNode) -> Div {
@@ -1947,7 +2286,7 @@ impl LightAiApp {
         wrapper
     }
 
-    fn render_graph(&self, cx: &mut Context<Self>) -> Div {
+    fn render_graph(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let graph = self.graph.clone();
         let bounds_cell = self.canvas_bounds.clone();
         let paint_graph = graph.clone();
@@ -2127,7 +2466,7 @@ impl LightAiApp {
             .min_h(px(0.))
             .child(self.render_graph_toolbar(cx))
             .child(canvas_area)
-            .children(self.render_node_inspector(cx))
+            .children(self.render_node_inspector(window, cx))
     }
 
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -2552,43 +2891,6 @@ impl Render for LightAiApp {
                 cx.on_next_frame(window, |_, _, cx| cx.notify());
             }
         }
-        let selected = self.selected_node.clone();
-        let mut edges_row = div().flex().flex_wrap().items_center().gap_1();
-        if let Some(selected) = selected {
-            let mut edge_rows = Vec::new();
-            for (index, edge) in self.graph.edges.iter().enumerate() {
-                if edge.from == selected || edge.to == selected {
-                    edge_rows.push((index, edge.clone()));
-                }
-            }
-            if !edge_rows.is_empty() {
-                edges_row = edges_row.child(div().text_xs().text_color(rgb(MUTED)).child("wires"));
-                for (index, edge) in edge_rows {
-                    let label = format!(
-                        "{}:{} → {}:{}  ×",
-                        edge.from, edge.from_port, edge.to, edge.to_port
-                    );
-                    edges_row = edges_row.child(
-                        div()
-                            .id(SharedString::from(format!("edge-{}", index)))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(rgb(SURFACE_ALT))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.remove_edge(index, cx)),
-                            )
-                            .child(label),
-                    );
-                }
-            }
-        }
-
         div()
             .size_full()
             .flex()
@@ -2602,9 +2904,8 @@ impl Render for LightAiApp {
                     .min_h(px(0.))
                     .overflow_hidden()
                     .child(self.render_sidebar(cx))
-                    .child(self.render_graph(cx)),
+                    .child(self.render_graph(window, cx)),
             )
-            .child(edges_row.px_3().py_1().bg(rgb(PANEL_ALT)))
             .child(self.render_output_dock(window, cx))
             .child(self.render_status_bar())
     }

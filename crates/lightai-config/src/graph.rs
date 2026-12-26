@@ -91,7 +91,7 @@ impl GraphNode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GraphEdge {
     pub from: String,
     #[serde(default = "input_port")]
@@ -446,6 +446,26 @@ impl GraphFile {
             .collect()
     }
 
+    /// Remove and return the most recently added edge entering `node_id` at
+    /// `port`, preserving its original position for a later restore.
+    pub fn detach_latest_incoming(
+        &mut self,
+        node_id: &str,
+        port: &str,
+    ) -> Option<(usize, GraphEdge)> {
+        let index = self
+            .edges
+            .iter()
+            .rposition(|edge| edge.to == node_id && edge.to_port == port)?;
+        Some((index, self.edges.remove(index)))
+    }
+
+    /// Reinsert a previously detached edge at its original position.
+    pub fn restore_edge(&mut self, index: usize, edge: GraphEdge) {
+        let index = index.min(self.edges.len());
+        self.edges.insert(index, edge);
+    }
+
     pub fn plugin_nodes(&self) -> BTreeSet<&str> {
         self.nodes
             .iter()
@@ -548,5 +568,28 @@ mod tests {
         graph.connect("input", &node, PROMPT_PORT).unwrap();
         graph.connect(&node, "result", INPUT_PORT).unwrap();
         graph.validate().unwrap();
+    }
+
+    #[test]
+    fn detaches_latest_incoming_edge_and_restores_original_position() {
+        let mut graph = GraphFile::new("detach", "Detach");
+        let a = graph.add_plugin("a", [0.0, 0.0]);
+        let b = graph.add_plugin("b", [0.0, 120.0]);
+        let c = graph.add_plugin("c", [240.0, 0.0]);
+        graph.connect("input", &a, PROMPT_PORT).unwrap();
+        graph.connect("input", &b, PROMPT_PORT).unwrap();
+        graph.connect(&a, &c, CONTEXT_PORT).unwrap();
+        graph.connect(&b, &c, CONTEXT_PORT).unwrap();
+        let before = graph.edges.clone();
+        let (index, edge) = graph.detach_latest_incoming(&c, CONTEXT_PORT).unwrap();
+        assert_eq!(edge.from, b);
+        assert_eq!(edge.to, c);
+        assert_eq!(edge.to_port, CONTEXT_PORT);
+        assert_eq!(graph.edges.len(), before.len() - 1);
+        assert_eq!(graph.incoming_to(&c, CONTEXT_PORT).len(), 1);
+        graph.restore_edge(index, edge);
+        assert_eq!(graph.edges, before);
+        assert_eq!(graph.edges[index], before[index]);
+        assert!(graph.detach_latest_incoming(&c, "missing").is_none());
     }
 }

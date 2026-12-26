@@ -11,7 +11,7 @@ profile as the CLI, and runs saved graphs in-process. There is no GTK shell.
 │  + Plugin A  ●   │                                                     │
 │  + Plugin B  ●   │   INPUT ──────► plugin ──────► RESULT               │
 │                  │          context / combine wires                    │
-│ SAVED GRAPHS     │ Node inspector (selected node, wires, strategies)   │
+│ SAVED GRAPHS     │ Node inspector (selected node, model URL, strategies)│
 ├──────────────────┴─────────────────────────────────────────────────────┤
 │ OUTPUT: conversation / streamed member preview                         │
 │ message input (click to focus, visible caret) · Run · Cancel · Reload  │
@@ -36,8 +36,12 @@ flat (no stage groups).
 - Drag from either end of a connection: an output port to an input port, or an input port to
   an output port. Click an output and then an input (or vice versa) to connect without holding
   the mouse. While dragging, a live Bézier wire follows the pointer and snaps to compatible
-  sockets; press Esc to cancel a pending wire. Use the selected-node inspector to delete a node,
-  remove its wires, or remove individual wires. Drag node cards to move them.
+  sockets; press Esc to cancel a pending wire. Dragging from a connected input port detaches
+  its most recent incoming wire: drop it on another compatible input port to reconnect it,
+  drop it on empty canvas to remove it, or press Esc to restore the original wire. Drag node
+  cards to move them.
+- Select a node and press `Delete` (or `Backspace`) while the canvas is focused to delete it.
+  The Input and Result nodes are fixed and cannot be deleted.
 - Graph navigation follows Blender conventions: opened and new graphs are framed automatically,
   middle-drag or right-drag pans the canvas, and Space+left-drag pans after clicking the canvas
   to focus it. The mouse wheel zooms around the cursor; trackpad scrolling pans and
@@ -59,10 +63,25 @@ flat (no stage groups).
 - Legacy ensemble presets remain available to the CLI; the GUI does not toggle
   combinations or edit ensembles directly.
 
+## Model URLs
+
+Selecting an `openai_compat` or `rwkv_sidecar` plugin node shows a **Model URL** field in the
+inspector. Click the field, type an `http://` or `https://` endpoint, and press Enter or click
+**Save URL** (Esc reverts the draft). LightAI validates the URL, writes
+`[backend].base_url` back to that plugin's manifest file, and reloads the plugin runtime and
+health check while keeping the current graph, unsaved graph edits, selection, and viewport.
+Saving preserves comments and unrelated fields in the manifest; legacy manifests without a
+source file are written to the first configured plugin directory. Edits to a manifest that
+uses `${ENV_VAR}` in `base_url` replace the placeholder with the literal URL.
+
 ## Running
 
 - Type a message and click Run (or press Enter). Engine events stream member deltas into the
   live preview; the final response and any `[audio: <path>]` metadata appear in OUTPUT.
+- When a plugin returns `metadata.audio_path` (for example Paradee), the generated `.wav` plays
+  automatically through the native audio output after the run finishes. Starting a new run,
+  cancelling, or reloading stops the current playback; playback errors are shown in the status
+  area without removing the response.
 - Press Esc or click Cancel to cancel the active run.
 - Reload re-reads `lightai.toml`, plugins, ensembles, and graphs.
 - Health checks run on load and are shown as colored dots. Plugin display names update to the
@@ -92,11 +111,13 @@ cargo run -p lightai-cli -- gui --config lightai.toml
 ## Linux dependencies
 
 ```bash
-sudo apt install build-essential pkg-config libfontconfig-dev \
+sudo apt install build-essential pkg-config libfontconfig-dev libasound2-dev \
   libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
 ```
 
-GPUI uses Wayland or X11 directly. A headless CI can build the crate; smoke tests need a display.
+GPUI uses Wayland or X11 directly, and native WAV playback uses ALSA on Linux. A headless CI
+can build the crate with the headers installed; display- and audio-dependent smoke tests need a
+display and an audio device.
 
 ## Design notes
 

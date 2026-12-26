@@ -17,6 +17,7 @@ lightai-engine.workspace = true
 lightai-runtime.workspace = true
 gpui.workspace = true
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+rodio.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tokio-util.workspace = true

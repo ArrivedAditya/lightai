@@ -72,6 +72,12 @@ Optional reasoning controls are forwarded when present:
 Bounded reasoning (`reasoning_content`) returned by the server is captured in
 `GenerateResponse.metadata.reasoning_content` instead of being mixed into the answer.
 
+In the GUI, select an `openai_compat` or `rwkv_sidecar` plugin node to edit its
+`[backend].base_url` directly. The URL must start with `http://` or `https://`; saving rewrites
+only that value in the manifest source file (preserving TOML comments and other fields) and
+reloads runtime health checks without discarding the current graph. Manifests loaded without a
+source path (legacy YAML imports) are written to the first configured plugin directory.
+
 ### RWKV-7 G1m (`rwkv_sidecar`)
 
 RWKV G1m is connected through the official Python `openai` package in your own environment.

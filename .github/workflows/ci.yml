@@ -24,6 +24,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential pkg-config libfontconfig-dev \
+            libasound2-dev \
             libwayland-dev libxkbcommon-dev libxcb1-dev \
             libxkbcommon-x11-dev libvulkan1
 

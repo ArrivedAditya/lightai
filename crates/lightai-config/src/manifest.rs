@@ -62,6 +62,11 @@ impl AdapterKind {
             AdapterKind::ParadeeSidecar => "paradee_sidecar",
         }
     }
+
+    /// Whether `[backend].base_url` is meaningful for this adapter.
+    pub const fn supports_base_url(self) -> bool {
+        matches!(self, AdapterKind::OpenAiCompat | AdapterKind::RwkvSidecar)
+    }
 }
 
 /// Static metadata for a plugin.
@@ -247,6 +252,10 @@ pub struct PluginManifest {
     pub defaults: GenerationDefaults,
     #[serde(default)]
     pub ui: UiHints,
+    /// Manifest file this plugin was loaded from. Not serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub source_path: Option<PathBuf>,
 }
 
 impl PluginManifest {
@@ -273,6 +282,7 @@ impl PluginManifest {
             },
             defaults: GenerationDefaults::default(),
             ui: UiHints::default(),
+            source_path: None,
         }
     }
 }
