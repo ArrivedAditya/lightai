@@ -39,7 +39,6 @@ Then point a manifest at it:
 [plugin]
 id = "my_plugin"
 name = "My Plugin"
-stages = ["process"]
 
 [backend]
 kind = "python_sidecar"
@@ -74,14 +73,15 @@ The default adapter echoes the last message, which is useful for protocol tests.
 - **Cactus / Needle 3**: selected by `kind = "cactus_sidecar"` or `entrypoint = "cactus"`.
   Requires `cactus-compute` in your environment. Uses a stateless Cactus/Needle agent
   (`cactus_mode = "complete"` or `"run"`), passes `max_new_tokens`, and forwards content or a
-  JSON envelope once for reflex escalation.
+  JSON envelope once while preserving structured tool-call output.
 - **RWKV-7 G1m**: selected by `kind = "rwkv_sidecar"` or `entrypoint = "rwkv"`. Requires the
   official `openai` package (`uv add openai`). The adapter streams `/v1/chat/completions`,
   normalizes `base_url` to end in `/v1`, calls `models.list()` for health, and forwards
   `reasoning_effort`, `thinking`, `reasoning_budget`, and `chat_template_kwargs` through
-  `extra_body`. `reasoning_content` is returned in metadata; `content` stays clean (or is
-  stripped by the `strip_think` move plugin). Low reasoning mode uses
-  `reasoning_effort = "low"`.
+  `extra_body`. `reasoning_content` is returned in metadata; `content` stays clean (or can be
+  stripped by the `strip_think` plugin). Low reasoning mode uses
+  `reasoning_effort = "low"`. The adapter reports the model ID returned by `/v1/models` so
+  LightAI can display the server's model name.
 
 ### Tests
 

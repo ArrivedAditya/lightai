@@ -3,7 +3,6 @@
 [ensemble]
 id = "rwkv-low-reasoning"
 name = "RWKV-7 G1m (low reasoning)"
-stage = "process"
 mode = "single"
 merge = "none"
 description = "Fast RWKV-7 G1m answers with low reasoning effort."

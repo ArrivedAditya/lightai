@@ -9,6 +9,40 @@ from typing import Any, Callable
 
 Emitter = Callable[[str], None]
 
+# Cactus 4.x is a function-calling engine: an unconstrained prompt normally
+# produces a call. A permissive responder tool gives plain completion plugins a
+# concrete surface for their final answer while other declared tool calls are
+# still returned as JSON.
+RESPOND_TOOL = {
+    "name": "respond",
+    "description": "Return the final answer to the user in plain text.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "answer": {
+                "type": "string",
+                "description": "The complete final answer for the user.",
+            }
+        },
+        "required": ["answer"],
+    },
+}
+
+
+def _responder_tools(tools: Any) -> Any:
+    if isinstance(tools, str) or not tools:
+        return [RESPOND_TOOL] if not tools else tools
+    if isinstance(tools, list):
+        existing = {
+            entry.get("name")
+            for entry in tools
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+        }
+        if "respond" in existing:
+            return tools
+        return [*tools, RESPOND_TOOL]
+    return tools
+
 
 class CactusAdapter:
     name = "cactus"
@@ -32,7 +66,11 @@ class CactusAdapter:
         if self._agent is not None and self._agent_key == key:
             return self._agent
         self._close_agent()
-        kwargs: dict[str, Any] = {"tools": self.tools, "stateless": True}
+        kwargs: dict[str, Any] = {
+            "tools": _responder_tools(self.tools),
+            "stateless": True,
+            "auto_date": False,
+        }
         if system:
             kwargs["system"] = system
         if self.weights:
@@ -63,6 +101,39 @@ class CactusAdapter:
                 "(run `uv add cactus-compute` in your project)",
             )
 
+    @staticmethod
+    def _content_from_response(raw: Any) -> str:
+        if isinstance(raw, str):
+            return raw
+        if not isinstance(raw, dict):
+            return json.dumps(raw, ensure_ascii=False)
+        for key in ("content", "response", "answer", "text"):
+            value = raw.get(key)
+            if isinstance(value, str):
+                return value
+        calls = raw.get("function_calls") or raw.get("suppressed_calls") or []
+        if isinstance(calls, list) and calls:
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                arguments = call.get("arguments")
+                if call.get("name") == "respond" and isinstance(arguments, dict):
+                    for key in ("answer", "text", "content"):
+                        answer = arguments.get(key)
+                        if isinstance(answer, str):
+                            return answer
+                    if len(arguments) == 1:
+                        only = next(iter(arguments.values()))
+                        if isinstance(only, str):
+                            return only
+            return json.dumps({"function_calls": calls}, ensure_ascii=False)
+        reasoning = raw.get("reasoning")
+        detail = reasoning if isinstance(reasoning, str) and reasoning else "empty result"
+        error = raw.get("error") or raw.get("error_code")
+        if error:
+            detail = f"{detail} ({error})"
+        raise RuntimeError(f"cactus returned no textual response: {detail}")
+
     def generate(
         self,
         messages: list[dict[str, Any]],
@@ -81,12 +152,7 @@ class CactusAdapter:
             raw = agent.complete(query, max_new_tokens=max_new_tokens)
         latency_ms = (time.perf_counter() - started) * 1000
 
-        if isinstance(raw, str):
-            content = raw
-        elif isinstance(raw, dict) and isinstance(raw.get("content"), str):
-            content = raw["content"]
-        else:
-            content = json.dumps(raw, ensure_ascii=False)
+        content = self._content_from_response(raw)
         if content:
             emit(content)
         return {

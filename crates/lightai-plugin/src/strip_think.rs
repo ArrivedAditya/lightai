@@ -8,7 +8,7 @@ use regex::Regex;
 
 use crate::{GenerateRequest, GenerateResponse, HealthStatus, ModelPlugin, PluginError};
 
-/// Plugin that mirrors the Python `strip_think` move module.
+/// Plugin that strips ` thinking...</think>` reasoning blocks from text.
 pub struct StripThinkPlugin {
     manifest: PluginManifest,
 }
@@ -58,16 +58,8 @@ impl ModelPlugin for StripThinkPlugin {
             .last()
             .map(|message| message.content.as_str())
             .unwrap_or("");
-        let marker = "Current draft: ";
-        let draft = if let Some((_, rest)) = raw.split_once(marker) {
-            rest.rsplit_once("\n\nProduce the final unified response.")
-                .map(|(draft, _)| draft)
-                .unwrap_or(rest)
-        } else {
-            raw
-        };
         Ok(GenerateResponse {
-            content: strip_think_blocks(draft),
+            content: strip_think_blocks(raw),
             tokens_in: raw.split_whitespace().count() as u64,
             tokens_out: 0,
             latency_ms: 0.1,

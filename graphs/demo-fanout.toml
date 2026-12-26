@@ -1,0 +1,65 @@
+version = 1
+
+[graph]
+id = "demo-fanout"
+name = "Demo Fan-out"
+version = 1
+description = "Run two mock plugins on the same prompt and concatenate their responses."
+
+[[nodes]]
+kind = "input"
+id = "input"
+position = [50.0, 170.0]
+
+[[nodes]]
+kind = "plugin"
+id = "mock_alpha"
+plugin_id = "mock_alpha"
+position = [235.0, 55.0]
+
+[[nodes]]
+kind = "plugin"
+id = "mock_beta"
+plugin_id = "mock_beta"
+position = [235.0, 245.0]
+
+[[nodes]]
+kind = "combine"
+id = "combine"
+strategy = "concat"
+position = [460.0, 150.0]
+
+[[nodes]]
+kind = "result"
+id = "result"
+position = [675.0, 170.0]
+
+[[edges]]
+from = "input"
+from_port = "text"
+to = "mock_alpha"
+to_port = "prompt"
+
+[[edges]]
+from = "input"
+from_port = "text"
+to = "mock_beta"
+to_port = "prompt"
+
+[[edges]]
+from = "mock_alpha"
+from_port = "text"
+to = "combine"
+to_port = "text"
+
+[[edges]]
+from = "mock_beta"
+from_port = "text"
+to = "combine"
+to_port = "text"
+
+[[edges]]
+from = "combine"
+from_port = "text"
+to = "result"
+to_port = "text"

@@ -1,7 +1,6 @@
 [ensemble]
 id = "demo-vote"
 name = "Demo Vote"
-stage = "process"
 mode = "parallel"
 merge = "vote"
 description = "Majority vote over short answers; ties fall back to manifest order."

@@ -15,10 +15,15 @@ from . import PROTOCOL_VERSION
 
 Emitter = Callable[[str], None]
 
+# Reserve the real stdout for the JSON-Lines protocol. Third-party libraries
+# (model installers, tokenizers, runtimes) sometimes print progress to stdout;
+# main() redirects their output to stderr so it cannot corrupt protocol frames.
+_PROTOCOL_OUT = sys.stdout
+
 
 def _write(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    _PROTOCOL_OUT.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    _PROTOCOL_OUT.flush()
 
 
 def _tokens(messages: list[dict[str, Any]]) -> int:
@@ -144,6 +149,10 @@ def build_adapter(config: dict[str, Any]) -> Any:
         from .adapters.rwkv import RwkvAdapter
 
         return RwkvAdapter(config)
+    if kind == "paradee_sidecar" or entrypoint == "paradee" or module.endswith(".paradee"):
+        from .adapters.paradee import ParadeeAdapter
+
+        return ParadeeAdapter(config)
     if entrypoint:
         return EntrypointAdapter(entrypoint)
     return EchoAdapter()
@@ -169,7 +178,11 @@ class Session:
 
     def health(self) -> dict[str, Any]:
         status, detail = self.adapter.health()
-        return {"status": status, "detail": detail}
+        result = {"status": status, "detail": detail}
+        model = getattr(self.adapter, "resolved_model", None)
+        if model:
+            result["model"] = str(model)
+        return result
 
     def generate(self, request_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         messages = params.get("messages") or []
@@ -183,6 +196,7 @@ def _error(request_id: Any, message: str) -> None:
 
 
 def main() -> int:
+    sys.stdout = sys.stderr
     session = Session()
     print(
         f"lightai-sidecar protocol={PROTOCOL_VERSION} python={platform.python_version()} "

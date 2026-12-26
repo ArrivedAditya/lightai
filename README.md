@@ -4,27 +4,19 @@ LightAI is a native Rust core for composing small language models into one syste
 Every model integration is a **plugin**, and plugins can run alone or together in an
 **ensemble** on a shared `Thread`.
 
-The desktop app is built with **GPUI** (no GTK shell). The terminal interface is built with
-**Ratatui**. The same engine powers the CLI/TUI, the optional HTTP daemon, and the GUI.
+The desktop app is built with **GPUI** (no GTK shell). The same engine powers the CLI, the
+optional HTTP daemon, and the GUI.
 
 ```
 stimulus
-  -> sense     perceive the request, choose processors
-  -> reflex    fast tool calls / extraction, may short-circuit
-  -> process   one model, or an ensemble of models
-  -> move      voice and formatting
+  -> one plugin, or any combination of plugins
+  -> optional merge strategy (concat, synthesize, vote, best_of, ...)
   -> answer
 ```
 
 ## Requirements
 
 - Rust 1.85+ (the workspace pins stable in `rust-toolchain.toml`).
-- Linux desktop dependencies for the GUI:
-
-  ```bash
-  sudo apt install build-essential pkg-config libfontconfig-dev \
-    libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
-  ```
 
 Python is **not** bundled. Plugins that need Python use the user's own `uv` project and
 environment; see [sidecar/README.md](sidecar/README.md).
@@ -49,16 +41,16 @@ llama-server -m RWKV7-G1m-2.9B-Q4_K_M.gguf --port 8081 -c 65536
 cargo run -p lightai-cli -- run "Summarize this note." --ensemble coding-crew --trace
 ```
 
-Interact in a terminal with the Ratatui TUI (`chat` on a TTY, or `tui` explicitly):
+Interact in a terminal with the line-based chat:
 
 ```bash
 cargo run -p lightai-cli -- chat --config lightai.toml
-cargo run -p lightai-cli -- chat --plain          # line-based fallback / pipes
-cargo run -p lightai-cli -- tui --ensemble rwkv-low-reasoning
 ```
 
 Launch the desktop app with `cargo run -p lightai-gui -- --config lightai.toml`, or through
-the CLI once both binaries are built:
+the CLI once both binaries are built. In the GUI, click a plugin in the library to place a
+node, wire its ports to other plugins or a Combine node, save the graph under `graphs/`, and
+run it from the composer:
 
 ```bash
 cargo build -p lightai-gui
@@ -69,8 +61,7 @@ cargo run -p lightai-cli -- gui --config lightai.toml
 
 ```bash
 lightai run "<prompt>" [--config lightai.toml] [--ensemble ID] [--mode MODE] [--merge MERGE] [--plugin ID] [--trace]
-lightai chat [...] [--plain]
-lightai tui [...]
+lightai chat [...]
 lightai plugins list
 lightai plugins check
 lightai ensembles list
@@ -87,15 +78,17 @@ lightai gui
 ## Plugins
 
 A plugin is a TOML manifest plus a compiled-in adapter kind. Manifests are data; they cannot
-execute arbitrary code. Ships with five adapters:
+execute arbitrary code. Ships with seven adapters:
 
 | Kind | Purpose |
 | :--- | :--- |
 | `openai_compat` | llama.cpp, vLLM, LM Studio, Ollama, OpenAI, RWKV server |
-| `python_sidecar` | Cactus/Needle 3, Hugging Face, torch, or your own Python code |
-| `cactus_sidecar` | Preset of `python_sidecar` for Cactus |
+| `python_sidecar` | Hugging Face, torch, or your own Python code |
+| `cactus_sidecar` | Preset of `python_sidecar` for Cactus / Needle 3 |
+| `rwkv_sidecar` | Preset of `python_sidecar` for RWKV-7 G1m via the `openai` Python package |
+| `paradee_sidecar` | Preset of `python_sidecar` for [Paradee 1.3](https://github.com/sahilmahendrakar/paradee) local TTS voice (24 kHz `.wav`) |
 | `mock` | Deterministic offline demos and tests |
-| `strip_think` | Remove `<think>...</think>` blocks in the move stage |
+| `strip_think` | Remove `<think>...</think>` blocks from responses |
 
 Example:
 
@@ -103,7 +96,6 @@ Example:
 [plugin]
 id = "rwkv7_g1m"
 name = "RWKV-7 G1m"
-stages = ["process"]
 capabilities = ["reasoning", "long_context", "general"]
 
 [backend]
@@ -119,8 +111,13 @@ max_tokens = 2048
 ```
 
 `reasoning_effort` accepts `none`, `minimal`, `low`, `medium`, or `high`; `thinking` and
-`reasoning_budget` are also supported. Install the SDK in your own environment with
-`uv add openai` (for RWKV) or `uv add cactus-compute` (for Needle 3).
+`reasoning_budget` are also supported. Install optional sidecar SDKs in your own environment:
+
+```bash
+uv add openai                                                       # for RWKV
+uv add cactus-compute                                               # for Needle 3
+pip install git+https://github.com/sahilmahendrakar/paradee soundfile  # for Paradee 1.3 voice
+```
 
 User manifests load from `./plugins/*.toml` and `$XDG_CONFIG_HOME/lightai/plugins/*.toml`.
 Project manifests override user manifests with the same ID. See [docs/plugins.md](docs/plugins.md).
@@ -128,7 +125,8 @@ Project manifests override user manifests with the same ID. See [docs/plugins.md
 ## Ensembles
 
 An ensemble is a named set of plugins with a mode and a merge strategy. Presets live in
-[`ensembles/`](ensembles) and are shared by the GUI and CLI.
+[`ensembles/`](ensembles) and are shared by the CLI. The GUI authors equivalent
+dataflow graphs in `graphs/*.toml` (input, plugin, combine, and result nodes).
 
 | Mode | Behavior |
 | :--- | :--- |
@@ -160,12 +158,11 @@ module with `entrypoint = "my_package:MyPlugin"`.
 
 ```
 crates/
-  lightai-core      Thread, stages, messages, traces
+  lightai-core      Thread, messages, traces
   lightai-config    TOML/YAML manifests, ensembles, migration
   lightai-plugin    plugin trait, registry, adapters
-  lightai-engine    sense/reflex/process/move, modes, merges
-  lightai-runtime   facade used by CLI, daemon, TUI, and GUI
-  lightai-tui       Ratatui terminal interface
+  lightai-engine    plugin execution, modes, merges
+  lightai-runtime   facade used by CLI, daemon, and GUI
   lightai-cli       `lightai` binary
   lightai-daemon    optional axum HTTP/SSE server
   lightai-gui       GPUI desktop app
@@ -198,5 +195,5 @@ python -m pytest sidecar/tests
 (cd legacy/python && PYTHONPATH=src python -m pytest)
 ```
 
-Terminal UI keys and slash commands are documented in [docs/tui.md](docs/tui.md).
-Architecture decisions are recorded in [`docs/adr/`](docs/adr).
+The project roadmap is in [PLAN.md](PLAN.md), and architecture decisions are recorded in
+[`docs/adr/`](docs/adr).

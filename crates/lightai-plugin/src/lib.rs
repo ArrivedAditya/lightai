@@ -12,7 +12,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use lightai_config::{BackendConfig, PluginManifest, SidecarSettings};
-use lightai_core::{new_id, PromptMessage, Stage};
+use lightai_core::{new_id, PromptMessage};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -157,6 +157,11 @@ pub enum GenerateDelta {
 pub trait ModelPlugin: Send + Sync {
     fn manifest(&self) -> &PluginManifest;
 
+    /// Model identifier reported by the backend, if known.
+    fn resolved_model(&self) -> Option<String> {
+        None
+    }
+
     async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, PluginError>;
 
     async fn generate_stream(
@@ -181,16 +186,12 @@ pub fn build_plugin(
         lightai_config::AdapterKind::OpenAiCompat => Arc::new(OpenAiCompatPlugin::new(manifest)?),
         lightai_config::AdapterKind::PythonSidecar
         | lightai_config::AdapterKind::CactusSidecar
-        | lightai_config::AdapterKind::RwkvSidecar => {
+        | lightai_config::AdapterKind::RwkvSidecar
+        | lightai_config::AdapterKind::ParadeeSidecar => {
             Arc::new(PythonSidecarPlugin::new(manifest, sidecar.clone()))
         }
     };
     Ok(plugin)
-}
-
-/// Collect the stages declared by a plugin manifest.
-pub fn stages(manifest: &PluginManifest) -> &[Stage] {
-    &manifest.plugin.stages
 }
 
 /// Return true when a backend requires a live process.
@@ -200,6 +201,7 @@ pub fn is_sidecar(backend: &BackendConfig) -> bool {
         lightai_config::AdapterKind::PythonSidecar
             | lightai_config::AdapterKind::CactusSidecar
             | lightai_config::AdapterKind::RwkvSidecar
+            | lightai_config::AdapterKind::ParadeeSidecar
     )
 }
 

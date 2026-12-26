@@ -1,5 +1,5 @@
-//! The LightAI pipeline: Sense -> Reflex -> Process -> Move over a shared
-//! [`Thread`], with single, parallel, sequential, race, and compare ensembles.
+//! The LightAI composition engine: run any plugin or plugin combination over a
+//! shared [`Thread`], with single, parallel, sequential, race, and compare modes.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -7,12 +7,10 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use lightai_config::{
-    EnsembleFile, EnsembleMember, GenerationDefaults, GenerationOverrides, PluginManifest,
-    ProjectConfig,
+    EnsembleFile, EnsembleMember, GenerationDefaults, GenerationOverrides, GraphFile, GraphNode,
+    PluginManifest, ProjectConfig,
 };
-use lightai_core::{
-    CombineMode, MergeStrategy, ProcessMode, PromptMessage, Role, Stage, Thread, TraceAction,
-};
+use lightai_core::{CombineMode, MergeStrategy, PromptMessage, Role, Thread, TraceAction};
 use lightai_plugin::{
     GenerateDelta, GenerateRequest, GenerationParams, ModelPlugin, PluginError, PluginRegistry,
 };
@@ -30,8 +28,8 @@ type ResolvedMember = (EnsembleMember, std::sync::Arc<dyn ModelPlugin>);
 /// Errors produced by the engine.
 #[derive(Debug, Error)]
 pub enum EngineError {
-    #[error("no enabled process plugins are available")]
-    NoProcessPlugins,
+    #[error("no enabled plugins are available")]
+    NoPlugins,
     #[error("ensemble '{0}' does not exist")]
     UnknownEnsemble(String),
     #[error("ensemble '{0}' has no enabled members")]
@@ -42,6 +40,10 @@ pub enum EngineError {
     AllMembersFailed { ensemble: String, errors: String },
     #[error("invalid ensemble '{0}': {1}")]
     InvalidEnsemble(String, String),
+    #[error("invalid graph: {0}")]
+    InvalidGraph(String),
+    #[error("graph node '{node}' failed: {error}")]
+    GraphNodeFailed { node: String, error: String },
     #[error(transparent)]
     Plugin(#[from] PluginError),
 }
@@ -51,7 +53,6 @@ pub enum EngineError {
 pub struct ModuleResponse {
     pub content: String,
     pub module_id: String,
-    pub stage: Stage,
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub latency_ms: f64,
@@ -66,7 +67,7 @@ pub struct MemberOutput {
     pub error: Option<String>,
 }
 
-/// Result of one full pipeline run.
+/// Result of one full run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunOutcome {
     pub response: ModuleResponse,
@@ -93,7 +94,6 @@ pub enum EngineEvent {
     MemberStarted {
         run_id: String,
         member_id: String,
-        stage: Stage,
     },
     MemberDelta {
         run_id: String,
@@ -124,13 +124,14 @@ pub enum EngineEvent {
     },
 }
 
-/// Executes ensembles over a shared Thread.
+/// Executes plugin combinations over a shared Thread.
 pub struct Engine {
     pub registry: PluginRegistry,
     pub ensembles: Vec<EnsembleFile>,
-    pub default_process_ensemble: Option<String>,
-    pub default_process_mode: ProcessMode,
-    pub default_processor_id: Option<String>,
+    pub graphs: Vec<GraphFile>,
+    pub default_ensemble: Option<String>,
+    pub default_mode: CombineMode,
+    pub default_plugin: Option<String>,
     pub name: String,
 }
 
@@ -139,9 +140,10 @@ impl Engine {
         Self {
             registry,
             ensembles: project.ensembles.clone(),
-            default_process_ensemble: project.default_process_ensemble.clone(),
-            default_process_mode: project.default_process_mode,
-            default_processor_id: project.default_processor_id.clone(),
+            graphs: project.graphs.clone(),
+            default_ensemble: project.default_ensemble.clone(),
+            default_mode: project.default_mode,
+            default_plugin: project.default_plugin.clone(),
             name: project.name.clone(),
         }
     }
@@ -157,13 +159,18 @@ impl Engine {
             .find(|ensemble| ensemble.ensemble.id == id)
     }
 
-    pub fn default_process_ensemble(&self) -> Option<&EnsembleFile> {
-        if let Some(id) = &self.default_process_ensemble {
+    pub fn default_ensemble(&self) -> Option<&EnsembleFile> {
+        if let Some(id) = &self.default_ensemble {
             return self.ensemble(id);
         }
         self.ensembles
             .iter()
-            .find(|ensemble| ensemble.ensemble.stage == Stage::Process && ensemble.ensemble.enabled)
+            .find(|ensemble| ensemble.ensemble.enabled)
+    }
+
+    /// Display names for plugins, preferring a model ID reported by the backend.
+    pub fn plugin_display_names(&self) -> BTreeMap<String, String> {
+        self.registry.plugin_display_names()
     }
 
     pub async fn run(
@@ -215,11 +222,8 @@ impl Engine {
         cancel: CancellationToken,
     ) -> Result<RunOutcome, EngineError> {
         thread.state.reset_turn();
-        let ensemble_hint = overrides
-            .ensemble
-            .clone()
-            .or_else(|| self.default_process_ensemble.clone())
-            .unwrap_or_else(|| "implicit".to_owned());
+        let ensemble = self.resolve_ensemble(thread, &overrides)?;
+        let ensemble_hint = ensemble.ensemble.id.clone();
         emit(
             &events,
             EngineEvent::RunStarted {
@@ -228,192 +232,49 @@ impl Engine {
             },
         );
 
-        self.run_sense(thread, &run_id, &events, &cancel).await?;
-        let reflex = self.run_reflex(thread, &run_id, &events, &cancel).await;
+        let members = self.resolve_members(&ensemble)?;
+        if members.is_empty() {
+            return Err(EngineError::NoMembers(ensemble.ensemble.id.clone()));
+        }
 
-        let (mut response, members) = if let Some(response) = reflex {
-            (response, Vec::new())
-        } else {
-            self.run_process(thread, &overrides, &run_id, &events, &cancel)
-                .await?
+        let (response, outputs) = match ensemble.ensemble.mode {
+            CombineMode::Single => {
+                self.exec_single(thread, &ensemble, &members, &run_id, &events, &cancel)
+                    .await?
+            }
+            CombineMode::Sequential => {
+                self.exec_sequential(thread, &ensemble, &members, &run_id, &events, &cancel)
+                    .await?
+            }
+            CombineMode::Race => {
+                self.exec_race(thread, &ensemble, &members, &run_id, &events, &cancel)
+                    .await?
+            }
+            CombineMode::Parallel | CombineMode::Compare => {
+                self.exec_parallel(thread, &ensemble, &members, &run_id, &events, &cancel)
+                    .await?
+            }
         };
 
         if cancel.is_cancelled() {
             return Err(EngineError::Plugin(PluginError::Cancelled));
         }
 
-        response = self
-            .run_move(thread, response, &run_id, &events, &cancel)
-            .await?;
         thread.add_message(
             Role::Assistant,
             response.content.clone(),
             Some(response.module_id.clone()),
-            Some(response.stage),
         );
 
-        Ok(RunOutcome { response, members })
+        Ok(RunOutcome {
+            response,
+            members: outputs,
+        })
     }
 
-    async fn run_sense(
+    fn resolve_ensemble(
         &self,
-        thread: &mut Thread,
-        run_id: &str,
-        events: &Option<UnboundedSender<EngineEvent>>,
-        cancel: &CancellationToken,
-    ) -> Result<(), EngineError> {
-        let members = self.stage_members(Stage::Sense);
-        if members.is_empty() {
-            return Ok(());
-        }
-        let processors = self.registry.by_stage(Stage::Process, true);
-        let catalog: Vec<Value> = processors
-            .iter()
-            .map(|plugin| {
-                let manifest = plugin.manifest();
-                json!({
-                    "id": manifest.plugin.id,
-                    "capabilities": manifest.plugin.capabilities,
-                    "priority": manifest.plugin.priority,
-                })
-            })
-            .collect();
-        let stimulus = thread.latest_user_message().to_owned();
-        let prompt = format!(
-            "Stimulus: {stimulus}\nAvailable processing modules: {}",
-            serde_json::to_string(&catalog).unwrap_or_else(|_| "[]".into())
-        );
-
-        for plugin in members {
-            let result = call_plugin(
-                plugin,
-                thread,
-                Stage::Sense,
-                Some(prompt.clone()),
-                None,
-                cancel.child_token(),
-                events.clone(),
-                run_id,
-            )
-            .await;
-            let response = match result {
-                Ok(response) => response,
-                Err(error) => {
-                    tracing::warn!("sense plugin failed: {error}");
-                    continue;
-                }
-            };
-            let Some(parsed) = parse_json_dict(&response.content) else {
-                thread
-                    .state
-                    .perceptions
-                    .insert(response.module_id.clone(), response.content);
-                continue;
-            };
-            if let Some(perceptions) = parsed.get("perceptions").and_then(Value::as_object) {
-                for (key, value) in perceptions {
-                    thread
-                        .state
-                        .perceptions
-                        .insert(key.clone(), value_to_text(value));
-                }
-            }
-            if let Some(selected) = parsed.get("selected_processors").and_then(Value::as_array) {
-                thread.state.selected_processors = selected
-                    .iter()
-                    .filter_map(|value| value.as_str().map(ToOwned::to_owned))
-                    .collect();
-            }
-            if let Some(mode) = parsed.get("process_mode").and_then(Value::as_str) {
-                thread.state.process_mode = match mode.to_ascii_lowercase().as_str() {
-                    "single" => Some(ProcessMode::Single),
-                    "parallel" => Some(ProcessMode::Parallel),
-                    "sequential" => Some(ProcessMode::Sequential),
-                    _ => thread.state.process_mode,
-                };
-            }
-        }
-        Ok(())
-    }
-
-    async fn run_reflex(
-        &self,
-        thread: &mut Thread,
-        run_id: &str,
-        events: &Option<UnboundedSender<EngineEvent>>,
-        cancel: &CancellationToken,
-    ) -> Option<ModuleResponse> {
-        let members = self.stage_members(Stage::Reflex);
-        for plugin in members {
-            let result = call_plugin(
-                plugin,
-                thread,
-                Stage::Reflex,
-                None,
-                None,
-                cancel.child_token(),
-                events.clone(),
-                run_id,
-            )
-            .await;
-            match result {
-                Ok(response) => {
-                    if is_reflex_pass(&response.content) {
-                        continue;
-                    }
-                    thread.state.reflex_triggered = Some(response.module_id.clone());
-                    thread
-                        .state
-                        .thoughts
-                        .insert(response.module_id.clone(), response.content.clone());
-                    return Some(response);
-                }
-                Err(error) => {
-                    tracing::warn!("reflex plugin failed: {error}");
-                    continue;
-                }
-            }
-        }
-        None
-    }
-
-    async fn run_process(
-        &self,
-        thread: &mut Thread,
-        overrides: &RunOverrides,
-        run_id: &str,
-        events: &Option<UnboundedSender<EngineEvent>>,
-        cancel: &CancellationToken,
-    ) -> Result<(ModuleResponse, Vec<MemberOutput>), EngineError> {
-        let ensemble = self.resolve_process_ensemble(thread, overrides)?;
-        let members = self.resolve_members(&ensemble)?;
-        if members.is_empty() {
-            return Err(EngineError::NoMembers(ensemble.ensemble.id.clone()));
-        }
-
-        match ensemble.ensemble.mode {
-            CombineMode::Single => {
-                self.exec_single(thread, &ensemble, &members, run_id, events, cancel)
-                    .await
-            }
-            CombineMode::Sequential => {
-                self.exec_sequential(thread, &ensemble, &members, run_id, events, cancel)
-                    .await
-            }
-            CombineMode::Race => {
-                self.exec_race(thread, &ensemble, &members, run_id, events, cancel)
-                    .await
-            }
-            CombineMode::Parallel | CombineMode::Compare => {
-                self.exec_parallel(thread, &ensemble, &members, run_id, events, cancel)
-                    .await
-            }
-        }
-    }
-
-    fn resolve_process_ensemble(
-        &self,
-        thread: &Thread,
+        _thread: &Thread,
         overrides: &RunOverrides,
     ) -> Result<EnsembleFile, EngineError> {
         let explicit = overrides.ensemble.is_some();
@@ -421,29 +282,31 @@ impl Engine {
             self.ensemble(id)
                 .cloned()
                 .ok_or_else(|| EngineError::UnknownEnsemble(id.clone()))?
-        } else if let Some(ensemble) = self.default_process_ensemble() {
+        } else if let Some(ensemble) = self.default_ensemble() {
             ensemble.clone()
         } else {
-            let members = self
-                .registry
-                .by_stage(Stage::Process, true)
-                .into_iter()
-                .map(|plugin| EnsembleMember {
-                    plugin_id: plugin.manifest().plugin.id.clone(),
-                    enabled: true,
-                    weight: 1.0,
-                    overrides: GenerationOverrides::default(),
-                })
-                .collect::<Vec<_>>();
-            if members.is_empty() {
-                return Err(EngineError::NoProcessPlugins);
+            let members = if overrides.member_ids.is_some() {
+                Vec::new()
+            } else {
+                self.registry
+                    .enabled()
+                    .into_iter()
+                    .map(|plugin| EnsembleMember {
+                        plugin_id: plugin.manifest().plugin.id.clone(),
+                        enabled: true,
+                        weight: 1.0,
+                        overrides: GenerationOverrides::default(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if members.is_empty() && overrides.member_ids.is_none() {
+                return Err(EngineError::NoPlugins);
             }
             EnsembleFile {
                 ensemble: lightai_config::EnsembleMeta {
                     id: "implicit".into(),
-                    name: "Implicit Process".into(),
-                    stage: Stage::Process,
-                    mode: self.default_process_mode.into(),
+                    name: "Implicit".into(),
+                    mode: self.default_mode,
                     merge: MergeStrategy::Concat,
                     synthesizer: None,
                     judge: None,
@@ -458,10 +321,16 @@ impl Engine {
 
         if let Some(mode) = overrides.mode {
             ensemble.ensemble.mode = mode;
-        } else if !explicit {
-            if let Some(mode) = thread.state.process_mode {
-                ensemble.ensemble.mode = mode.into();
+        } else if let Some(ids) = &overrides.member_ids {
+            if !explicit {
+                ensemble.ensemble.mode = if ids.len() > 1 {
+                    CombineMode::Parallel
+                } else {
+                    CombineMode::Single
+                };
             }
+        } else if !explicit && ensemble.ensemble.id == "implicit" {
+            ensemble.ensemble.mode = self.default_mode;
         }
 
         if let Some(merge) = overrides.merge {
@@ -478,24 +347,12 @@ impl Engine {
                     overrides: GenerationOverrides::default(),
                 })
                 .collect();
-        } else if !explicit && !thread.state.selected_processors.is_empty() {
-            let selected: Vec<String> = thread
-                .state
-                .selected_processors
-                .iter()
-                .filter(|id| self.registry.contains(id))
-                .cloned()
-                .collect();
-            if !selected.is_empty() {
-                ensemble
-                    .members
-                    .retain(|member| selected.contains(&member.plugin_id));
-                ensemble.members.sort_by_key(|member| {
-                    selected
-                        .iter()
-                        .position(|id| id == &member.plugin_id)
-                        .unwrap_or(usize::MAX)
-                });
+            if !explicit && overrides.merge.is_none() {
+                ensemble.ensemble.merge = match ensemble.ensemble.mode {
+                    CombineMode::Single | CombineMode::Compare => MergeStrategy::None,
+                    CombineMode::Race => MergeStrategy::FirstSuccess,
+                    CombineMode::Parallel | CombineMode::Sequential => MergeStrategy::Concat,
+                };
             }
         }
 
@@ -517,58 +374,22 @@ impl Engine {
                 .get(&member.plugin_id)
                 .cloned()
                 .ok_or_else(|| EngineError::UnknownPlugin(member.plugin_id.clone()))?;
-            if !plugin
-                .manifest()
-                .plugin
-                .stages
-                .contains(&ensemble.ensemble.stage)
-            {
-                return Err(EngineError::InvalidEnsemble(
-                    ensemble.ensemble.id.clone(),
-                    format!(
-                        "plugin '{}' does not support stage '{}'",
-                        member.plugin_id, ensemble.ensemble.stage
-                    ),
-                ));
-            }
             members.push((member.clone(), plugin));
         }
         Ok(members)
-    }
-
-    fn stage_members(&self, stage: Stage) -> Vec<std::sync::Arc<dyn ModelPlugin>> {
-        if let Some(ensemble) = self
-            .ensembles
-            .iter()
-            .find(|ensemble| ensemble.ensemble.stage == stage && ensemble.ensemble.enabled)
-        {
-            let ids: Vec<&String> = ensemble
-                .members
-                .iter()
-                .filter(|member| member.enabled)
-                .map(|member| &member.plugin_id)
-                .collect();
-            if !ids.is_empty() {
-                return ids
-                    .into_iter()
-                    .filter_map(|id| self.registry.get(id).cloned())
-                    .collect();
-            }
-        }
-        self.registry.by_stage(stage, true)
     }
 
     async fn exec_single(
         &self,
         thread: &mut Thread,
         ensemble: &EnsembleFile,
-        members: &[(EnsembleMember, std::sync::Arc<dyn ModelPlugin>)],
+        members: &[ResolvedMember],
         run_id: &str,
         events: &Option<UnboundedSender<EngineEvent>>,
         cancel: &CancellationToken,
     ) -> Result<(ModuleResponse, Vec<MemberOutput>), EngineError> {
         let chosen = self
-            .default_processor_id
+            .default_plugin
             .as_ref()
             .and_then(|id| {
                 members
@@ -582,7 +403,6 @@ impl Engine {
         let response = call_plugin(
             plugin,
             thread,
-            Stage::Process,
             None,
             Some(params),
             cancel.child_token(),
@@ -592,7 +412,7 @@ impl Engine {
         .await?;
         thread
             .state
-            .thoughts
+            .outputs
             .insert(response.module_id.clone(), response.content.clone());
         let output = MemberOutput {
             plugin_id: response.module_id.clone(),
@@ -614,7 +434,7 @@ impl Engine {
         &self,
         thread: &mut Thread,
         ensemble: &EnsembleFile,
-        members: &[(EnsembleMember, std::sync::Arc<dyn ModelPlugin>)],
+        members: &[ResolvedMember],
         run_id: &str,
         events: &Option<UnboundedSender<EngineEvent>>,
         cancel: &CancellationToken,
@@ -635,7 +455,6 @@ impl Engine {
                     call_plugin(
                         plugin,
                         &mut branch,
-                        Stage::Process,
                         None,
                         Some(params),
                         cancel,
@@ -675,7 +494,7 @@ impl Engine {
                 Ok(response) => {
                     thread
                         .state
-                        .thoughts
+                        .outputs
                         .insert(response.module_id.clone(), response.content.clone());
                     succeeded.push((index, response.clone()));
                     outputs.push(MemberOutput {
@@ -685,7 +504,7 @@ impl Engine {
                     });
                 }
                 Err(error) => {
-                    add_error_trace(thread, Stage::Process, &plugin_id, &error);
+                    add_error_trace(thread, &plugin_id, &error);
                     outputs.push(MemberOutput {
                         plugin_id,
                         response: None,
@@ -734,34 +553,20 @@ impl Engine {
         &self,
         thread: &mut Thread,
         ensemble: &EnsembleFile,
-        members: &[(EnsembleMember, std::sync::Arc<dyn ModelPlugin>)],
+        members: &[ResolvedMember],
         run_id: &str,
         events: &Option<UnboundedSender<EngineEvent>>,
         cancel: &CancellationToken,
     ) -> Result<(ModuleResponse, Vec<MemberOutput>), EngineError> {
-        let stimulus = thread.latest_user_message().to_owned();
         let mut responses = Vec::new();
         let mut outputs = Vec::new();
-        for (index, (member, plugin)) in members.iter().enumerate() {
-            let prompt = if index == 0 {
-                None
-            } else {
-                let prior = thread
-                    .state
-                    .thoughts
-                    .iter()
-                    .map(|(id, text)| format!("[{id}]: {text}"))
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                Some(format!(
-                    "Original request: {stimulus}\n\nPrior processing thoughts:\n{prior}\n\nContinue or refine the solution."
-                ))
-            };
+        let mut previous: Option<String> = None;
+        for (member, plugin) in members {
+            let prompt = previous.clone();
             let params = member_params(&plugin.manifest().defaults, &member.overrides);
             let response = call_plugin(
                 plugin.clone(),
                 thread,
-                Stage::Process,
                 prompt,
                 Some(params),
                 cancel.child_token(),
@@ -771,8 +576,9 @@ impl Engine {
             .await?;
             thread
                 .state
-                .thoughts
+                .outputs
                 .insert(response.module_id.clone(), response.content.clone());
+            previous = Some(response.content.clone());
             responses.push(response.clone());
             outputs.push(MemberOutput {
                 plugin_id: response.module_id.clone(),
@@ -797,7 +603,7 @@ impl Engine {
         &self,
         thread: &mut Thread,
         ensemble: &EnsembleFile,
-        members: &[(EnsembleMember, std::sync::Arc<dyn ModelPlugin>)],
+        members: &[ResolvedMember],
         run_id: &str,
         events: &Option<UnboundedSender<EngineEvent>>,
         cancel: &CancellationToken,
@@ -819,7 +625,6 @@ impl Engine {
                     call_plugin(
                         plugin,
                         &mut branch,
-                        Stage::Process,
                         None,
                         Some(params),
                         child_cancel,
@@ -859,7 +664,7 @@ impl Engine {
                     thread.merge(&[branch]);
                     thread
                         .state
-                        .thoughts
+                        .outputs
                         .insert(response.module_id.clone(), response.content.clone());
                     outputs.push(MemberOutput {
                         plugin_id: plugin_id.clone(),
@@ -882,7 +687,7 @@ impl Engine {
                         Err(error) => error.to_string(),
                     };
                     thread.merge(&[branch]);
-                    add_error_trace(thread, Stage::Process, &plugin_id, &error);
+                    add_error_trace(thread, &plugin_id, &error);
                     errors.push(format!("{plugin_id}: {error}"));
                     outputs.push(MemberOutput {
                         plugin_id,
@@ -896,6 +701,512 @@ impl Engine {
         Err(EngineError::AllMembersFailed {
             ensemble: ensemble.ensemble.id.clone(),
             errors: errors.join("; "),
+        })
+    }
+
+    pub fn graph(&self, id: &str) -> Option<&GraphFile> {
+        self.graphs.iter().find(|graph| graph.graph.id == id)
+    }
+
+    /// Execute a saved or in-memory node graph over a shared Thread.
+    pub async fn run_graph_cancellable(
+        &self,
+        thread: &mut Thread,
+        graph: &GraphFile,
+        prompt: impl Into<String>,
+        events: Option<UnboundedSender<EngineEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, EngineError> {
+        let prompt = prompt.into();
+        thread.add_message(Role::User, prompt.clone(), None);
+        let run_id = lightai_core::new_id();
+        emit(
+            &events,
+            EngineEvent::RunStarted {
+                run_id: run_id.clone(),
+                ensemble_id: format!("graph:{}", graph.graph.id),
+            },
+        );
+        let result = self
+            .run_graph_inner(thread, graph, prompt, &run_id, &events, &cancel)
+            .await;
+        match &result {
+            Ok(outcome) => emit(
+                &events,
+                EngineEvent::RunFinished {
+                    run_id,
+                    response: outcome.response.clone(),
+                },
+            ),
+            Err(error) => emit(
+                &events,
+                EngineEvent::RunFailed {
+                    run_id,
+                    error: error.to_string(),
+                },
+            ),
+        }
+        result
+    }
+
+    async fn run_graph_inner(
+        &self,
+        thread: &mut Thread,
+        graph: &GraphFile,
+        prompt: String,
+        run_id: &str,
+        events: &Option<UnboundedSender<EngineEvent>>,
+        cancel: &CancellationToken,
+    ) -> Result<RunOutcome, EngineError> {
+        graph.validate().map_err(EngineError::InvalidGraph)?;
+        for plugin_id in graph.plugin_nodes() {
+            if self.registry.get(plugin_id).is_none() {
+                return Err(EngineError::UnknownPlugin(plugin_id.to_owned()));
+            }
+        }
+        for node in &graph.nodes {
+            if let GraphNode::Combine {
+                strategy,
+                synthesizer,
+                judge,
+                ..
+            } = node
+            {
+                let (role, helper) = match strategy {
+                    MergeStrategy::Synthesize => ("synthesizer", synthesizer.as_deref()),
+                    MergeStrategy::BestOf => ("judge", judge.as_deref()),
+                    _ => continue,
+                };
+                let id = helper.ok_or_else(|| {
+                    EngineError::InvalidGraph(format!("combine node '{}' has no {role}", node.id()))
+                })?;
+                if self.registry.get(id).is_none() {
+                    return Err(EngineError::UnknownPlugin(id.to_owned()));
+                }
+            }
+        }
+
+        thread.state.reset_turn();
+        let order = graph
+            .topological_order()
+            .map_err(EngineError::InvalidGraph)?;
+        let mut depths: BTreeMap<String, usize> = BTreeMap::new();
+        for id in &order {
+            let depth = graph
+                .edges
+                .iter()
+                .filter(|edge| &edge.to == id)
+                .map(|edge| depths.get(&edge.from).copied().unwrap_or(0) + 1)
+                .max()
+                .unwrap_or(0);
+            depths.insert(id.clone(), depth);
+        }
+        let max_depth = depths.values().copied().max().unwrap_or(0);
+        let mut outputs: BTreeMap<String, Result<ModuleResponse, EngineError>> = BTreeMap::new();
+
+        type GraphTask = (
+            String,
+            Option<String>,
+            Option<Thread>,
+            Result<ModuleResponse, EngineError>,
+        );
+
+        for depth in 0..=max_depth {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Plugin(PluginError::Cancelled));
+            }
+            let level: Vec<&GraphNode> = graph
+                .nodes
+                .iter()
+                .filter(|node| depths.get(node.id()).copied().unwrap_or(0) == depth)
+                .collect();
+            let mut tasks: JoinSet<GraphTask> = JoinSet::new();
+
+            for node in &level {
+                match node {
+                    GraphNode::Input { id, .. } => {
+                        outputs.insert(
+                            id.clone(),
+                            Ok(ModuleResponse {
+                                content: prompt.clone(),
+                                module_id: "input".into(),
+                                tokens_in: prompt.split_whitespace().count() as u64,
+                                tokens_out: 0,
+                                latency_ms: 0.0,
+                                metadata: json!({"kind": "input"}),
+                            }),
+                        );
+                    }
+                    GraphNode::Result { id, .. } => {
+                        let incoming = graph.incoming_to(id, lightai_config::graph::INPUT_PORT);
+                        let mut responses = Vec::new();
+                        let mut errors = Vec::new();
+                        for edge in incoming {
+                            match outputs.get(&edge.from) {
+                                Some(Ok(response)) => responses.push(response.clone()),
+                                Some(Err(error)) => errors.push(format!("{}: {error}", edge.from)),
+                                None => errors.push(format!("{}: no output", edge.from)),
+                            }
+                        }
+                        let result = if responses.is_empty() {
+                            Err(EngineError::GraphNodeFailed {
+                                node: id.clone(),
+                                error: if errors.is_empty() {
+                                    "no input connections".into()
+                                } else {
+                                    format!("all inputs failed: {}", errors.join("; "))
+                                },
+                            })
+                        } else if responses.len() == 1 {
+                            Ok(responses.remove(0))
+                        } else {
+                            Ok(concat(&responses))
+                        };
+                        outputs.insert(id.clone(), result);
+                    }
+                    GraphNode::Plugin { id, plugin_id, .. } => {
+                        let prompt_edge = graph
+                            .incoming_to(id, lightai_config::graph::PROMPT_PORT)
+                            .into_iter()
+                            .next();
+                        let Some(prompt_edge) = prompt_edge else {
+                            outputs.insert(
+                                id.clone(),
+                                Err(EngineError::InvalidGraph(format!(
+                                    "plugin node '{id}' needs a prompt connection"
+                                ))),
+                            );
+                            continue;
+                        };
+                        let prompt_response = match outputs.get(&prompt_edge.from) {
+                            Some(Ok(response)) => response.clone(),
+                            Some(Err(error)) => {
+                                let message =
+                                    format!("prompt source '{}' failed: {error}", prompt_edge.from);
+                                add_error_trace(thread, plugin_id, &message);
+                                emit(
+                                    events,
+                                    EngineEvent::MemberFailed {
+                                        run_id: run_id.to_owned(),
+                                        member_id: plugin_id.clone(),
+                                        error: message.clone(),
+                                    },
+                                );
+                                outputs.insert(
+                                    id.clone(),
+                                    Err(EngineError::GraphNodeFailed {
+                                        node: id.clone(),
+                                        error: message,
+                                    }),
+                                );
+                                continue;
+                            }
+                            None => {
+                                let message = format!(
+                                    "prompt source '{}' produced no output",
+                                    prompt_edge.from
+                                );
+                                outputs.insert(
+                                    id.clone(),
+                                    Err(EngineError::GraphNodeFailed {
+                                        node: id.clone(),
+                                        error: message,
+                                    }),
+                                );
+                                continue;
+                            }
+                        };
+                        let context = graph
+                            .incoming_to(id, lightai_config::graph::CONTEXT_PORT)
+                            .into_iter()
+                            .filter_map(|edge| match outputs.get(&edge.from) {
+                                Some(Ok(response)) => {
+                                    Some(format!("[{}]: {}", edge.from, response.content))
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let combined_prompt = if context.is_empty() {
+                            prompt_response.content
+                        } else {
+                            format!(
+                                "{}\n\nContext from connected nodes:\n{}",
+                                prompt_response.content,
+                                context.join("\n\n")
+                            )
+                        };
+                        let plugin = self
+                            .registry
+                            .get(plugin_id)
+                            .cloned()
+                            .ok_or_else(|| EngineError::UnknownPlugin(plugin_id.clone()))?;
+                        let branch = thread.fork();
+                        let events = events.clone();
+                        let task_run_id = run_id.to_owned();
+                        let cancel = cancel.child_token();
+                        let node_id = id.clone();
+                        let plugin_label = plugin_id.clone();
+                        tasks.spawn(async move {
+                            let mut branch = branch;
+                            let response = call_plugin(
+                                plugin,
+                                &mut branch,
+                                Some(combined_prompt),
+                                None,
+                                cancel,
+                                events,
+                                &task_run_id,
+                            )
+                            .await
+                            .map_err(EngineError::Plugin);
+                            (node_id, Some(plugin_label), Some(branch), response)
+                        });
+                    }
+                    GraphNode::Combine {
+                        id,
+                        strategy,
+                        synthesizer,
+                        judge,
+                        ..
+                    } => {
+                        let incoming = graph.incoming_to(id, lightai_config::graph::INPUT_PORT);
+                        let mut successes: Vec<ModuleResponse> = Vec::new();
+                        let mut errors: Vec<String> = Vec::new();
+                        for edge in incoming {
+                            match outputs.get(&edge.from) {
+                                Some(Ok(response)) => {
+                                    let mut labelled = response.clone();
+                                    labelled.module_id = edge.from.clone();
+                                    successes.push(labelled);
+                                }
+                                Some(Err(error)) => errors.push(format!("{}: {error}", edge.from)),
+                                None => errors.push(format!("{}: no output", edge.from)),
+                            }
+                        }
+                        let strategy = *strategy;
+                        let helper = match strategy {
+                            MergeStrategy::Synthesize => synthesizer
+                                .as_deref()
+                                .and_then(|id| self.registry.get(id))
+                                .cloned(),
+                            MergeStrategy::BestOf => judge
+                                .as_deref()
+                                .and_then(|id| self.registry.get(id))
+                                .cloned(),
+                            _ => None,
+                        };
+                        let branch = thread.fork();
+                        let events = events.clone();
+                        let task_run_id = run_id.to_owned();
+                        let cancel = cancel.child_token();
+                        let node_id = id.clone();
+                        let stimulus = thread.latest_user_message().to_owned();
+                        tasks.spawn(async move {
+                            let mut branch = branch;
+                            let response = async {
+                                match strategy {
+                                    MergeStrategy::FirstSuccess => {
+                                        let selected = successes
+                                            .into_iter()
+                                            .find(|response| !response.content.trim().is_empty());
+                                        selected.ok_or_else(|| EngineError::GraphNodeFailed {
+                                            node: node_id.clone(),
+                                            error: if errors.is_empty() {
+                                                "no successful candidates".into()
+                                            } else {
+                                                format!(
+                                                    "all inputs failed: {}",
+                                                    errors.join("; ")
+                                                )
+                                            },
+                                        })
+                                    }
+                                    _ => {
+                                        if successes.is_empty() {
+                                            return Err(EngineError::GraphNodeFailed {
+                                                node: node_id.clone(),
+                                                error: if errors.is_empty() {
+                                                    "no input candidates".into()
+                                                } else {
+                                                    format!(
+                                                        "all inputs failed: {}",
+                                                        errors.join("; ")
+                                                    )
+                                                },
+                                            });
+                                        }
+                                        match strategy {
+                                            MergeStrategy::Concat | MergeStrategy::None => {
+                                                Ok(concat(&successes))
+                                            }
+                                            MergeStrategy::Vote => Ok(vote(&successes)),
+                                            MergeStrategy::Synthesize => {
+                                                let plugin = helper.ok_or_else(|| {
+                                                    EngineError::InvalidGraph(
+                                                        "synthesize requires a synthesizer".into(),
+                                                    )
+                                                })?;
+                                                let candidates = successes
+                                                    .iter()
+                                                    .map(|response| {
+                                                        format!(
+                                                            "[{}]: {}",
+                                                            response.module_id,
+                                                            response.content
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n\n");
+                                                let prompt = format!(
+                                                    "User stimulus: {stimulus}\n\nCandidate responses:\n{candidates}\n\nSynthesize one final answer that is better than any single candidate."
+                                                );
+                                                let mut response = call_plugin(
+                                                    plugin,
+                                                    &mut branch,
+                                                    Some(prompt),
+                                                    None,
+                                                    cancel.child_token(),
+                                                    events.clone(),
+                                                    &task_run_id,
+                                                )
+                                                .await
+                                                .map_err(EngineError::Plugin)?;
+                                                response.metadata =
+                                                    json!({"merge": "synthesize"});
+                                                Ok(response)
+                                            }
+                                            MergeStrategy::BestOf => {
+                                                let plugin = helper.ok_or_else(|| {
+                                                    EngineError::InvalidGraph(
+                                                        "best_of requires a judge".into(),
+                                                    )
+                                                })?;
+                                                let candidate_text = successes
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(index, response)| {
+                                                        format!(
+                                                            "{index}. [{}]: {}",
+                                                            response.module_id,
+                                                            response.content
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n\n");
+                                                let prompt = format!(
+                                                    "User stimulus: {stimulus}\n\nCandidates:\n{candidate_text}\n\nScore the candidates for correctness, completeness, and clarity. Return ONLY JSON: {{\"winner\": <zero-based index>, \"scores\": [<number>...], \"reason\": \"...\"}}."
+                                                );
+                                                let judge_response = call_plugin(
+                                                    plugin,
+                                                    &mut branch,
+                                                    Some(prompt),
+                                                    None,
+                                                    cancel.child_token(),
+                                                    events.clone(),
+                                                    &task_run_id,
+                                                )
+                                                .await
+                                                .map_err(EngineError::Plugin)?;
+                                                let winner = parse_json_dict(&judge_response.content)
+                                                    .and_then(|parsed| {
+                                                        parsed.get("winner").and_then(Value::as_u64)
+                                                    })
+                                                    .map(|index| index as usize)
+                                                    .filter(|index| *index < successes.len())
+                                                    .unwrap_or(0);
+                                                let mut response = successes[winner].clone();
+                                                response.module_id = "best_of".into();
+                                                response.metadata = json!({
+                                                    "merge": "best_of",
+                                                    "winner": winner,
+                                                    "judge_response": judge_response.content,
+                                                });
+                                                Ok(response)
+                                            }
+                                            MergeStrategy::FirstSuccess => unreachable!(),
+                                        }
+                                    }
+                                }
+                            }
+                            .await;
+                            (node_id, None, Some(branch), response)
+                        });
+                    }
+                }
+            }
+
+            while let Some(joined) = tasks.join_next().await {
+                if cancel.is_cancelled() {
+                    tasks.abort_all();
+                    return Err(EngineError::Plugin(PluginError::Cancelled));
+                }
+                let (node_id, plugin_id, branch, result) = joined
+                    .map_err(|error| EngineError::InvalidGraph(format!("task failed: {error}")))?;
+                if let Some(branch) = branch {
+                    thread.merge(&[branch]);
+                }
+                if matches!(&result, Err(EngineError::Plugin(PluginError::Cancelled))) {
+                    tasks.abort_all();
+                    return Err(EngineError::Plugin(PluginError::Cancelled));
+                }
+                if let Ok(response) = &result {
+                    let key = plugin_id.clone().unwrap_or_else(|| node_id.clone());
+                    thread.state.outputs.insert(key, response.content.clone());
+                }
+                outputs.insert(node_id, result);
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(EngineError::Plugin(PluginError::Cancelled));
+        }
+        let result_node = graph
+            .nodes
+            .iter()
+            .find_map(|node| match node {
+                GraphNode::Result { id, .. } => Some(id),
+                _ => None,
+            })
+            .ok_or_else(|| EngineError::InvalidGraph("graph has no result node".into()))?;
+        let final_response = match outputs.remove(result_node) {
+            Some(Ok(response)) => response,
+            Some(Err(error)) => return Err(error),
+            None => return Err(EngineError::InvalidGraph("graph produced no result".into())),
+        };
+        thread.add_message(
+            Role::Assistant,
+            final_response.content.clone(),
+            Some(final_response.module_id.clone()),
+        );
+        emit(
+            events,
+            EngineEvent::Merged {
+                run_id: run_id.to_owned(),
+                output: final_response.clone(),
+            },
+        );
+        let members = graph
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                GraphNode::Plugin { id, plugin_id, .. } => {
+                    let (response, error) = match outputs.get(id) {
+                        Some(Ok(response)) => (Some(response.clone()), None),
+                        Some(Err(error)) => (None, Some(error.to_string())),
+                        None => (None, Some("node did not run".into())),
+                    };
+                    Some(MemberOutput {
+                        plugin_id: plugin_id.clone(),
+                        response,
+                        error,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        Ok(RunOutcome {
+            response: final_response,
+            members,
         })
     }
 
@@ -944,7 +1255,6 @@ impl Engine {
                 let response = call_plugin(
                     plugin,
                     thread,
-                    Stage::Move,
                     Some(prompt),
                     None,
                     cancel.child_token(),
@@ -953,7 +1263,6 @@ impl Engine {
                 )
                 .await?;
                 Ok(ModuleResponse {
-                    stage: Stage::Process,
                     metadata: json!({"merge": "synthesize", "synthesizer": id}),
                     ..response
                 })
@@ -1003,7 +1312,6 @@ impl Engine {
         let judge_response = call_plugin(
             plugin,
             thread,
-            Stage::Move,
             Some(prompt),
             None,
             cancel.child_token(),
@@ -1018,7 +1326,6 @@ impl Engine {
             .unwrap_or(0);
         let mut response = responses[winner].clone();
         response.module_id = format!("best_of:{judge}");
-        response.stage = Stage::Process;
         response.metadata = json!({
             "merge": "best_of",
             "judge": judge,
@@ -1026,51 +1333,6 @@ impl Engine {
             "judge_response": judge_response.content,
         });
         Ok(response)
-    }
-
-    async fn run_move(
-        &self,
-        thread: &mut Thread,
-        fallback: ModuleResponse,
-        run_id: &str,
-        events: &Option<UnboundedSender<EngineEvent>>,
-        cancel: &CancellationToken,
-    ) -> Result<ModuleResponse, EngineError> {
-        let members = self.stage_members(Stage::Move);
-        if members.is_empty() {
-            return Ok(fallback);
-        }
-
-        let stimulus = thread.latest_user_message().to_owned();
-        let mut current = fallback;
-        let mut last = current.clone();
-        for plugin in members {
-            let thoughts = thread
-                .state
-                .thoughts
-                .iter()
-                .map(|(id, text)| format!("[{id}]: {text}"))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let prompt = format!(
-                "User stimulus: {stimulus}\n\nProcessing thoughts:\n{thoughts}\n\nCurrent draft: {}\n\nProduce the final unified response.",
-                current.content
-            );
-            let response = call_plugin(
-                plugin,
-                thread,
-                Stage::Move,
-                Some(prompt),
-                None,
-                cancel.child_token(),
-                events.clone(),
-                run_id,
-            )
-            .await?;
-            current = response.clone();
-            last = response;
-        }
-        Ok(last)
     }
 }
 
@@ -1113,30 +1375,21 @@ fn member_timeout(ensemble: &EnsembleFile, manifest: &PluginManifest) -> Duratio
         .unwrap_or_else(|| Duration::from_secs(900))
 }
 
-fn value_to_text(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
 fn emit(events: &Option<UnboundedSender<EngineEvent>>, event: EngineEvent) {
     if let Some(sender) = events {
         let _ = sender.send(event);
     }
 }
 
-fn add_error_trace<E: ToString>(thread: &mut Thread, stage: Stage, plugin_id: &str, error: &E) {
+fn add_error_trace<E: ToString>(thread: &mut Thread, plugin_id: &str, error: &E) {
     let mut details = Map::new();
     details.insert("error".into(), Value::String(error.to_string()));
-    thread.add_trace(stage, plugin_id, TraceAction::Error, 0.0, 0, 0, details);
+    thread.add_trace(plugin_id, TraceAction::Error, 0.0, 0, 0, details);
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn call_plugin(
     plugin: std::sync::Arc<dyn ModelPlugin>,
     thread: &mut Thread,
-    stage: Stage,
     prompt_override: Option<String>,
     params_override: Option<GenerationParams>,
     cancel: CancellationToken,
@@ -1170,7 +1423,6 @@ async fn call_plugin(
         EngineEvent::MemberStarted {
             run_id: run_id.to_owned(),
             member_id: plugin_id.clone(),
-            stage,
         },
     );
 
@@ -1184,7 +1436,7 @@ async fn call_plugin(
     let mut stream = match plugin.generate_stream(request).await {
         Ok(stream) => stream,
         Err(error) => {
-            add_error_trace(thread, stage, &plugin_id, &error);
+            add_error_trace(thread, &plugin_id, &error);
             emit(
                 &events,
                 EngineEvent::MemberFailed {
@@ -1203,7 +1455,7 @@ async fn call_plugin(
         let next = tokio::select! {
             _ = cancel.cancelled() => {
                 let error = PluginError::Cancelled;
-                add_error_trace(thread, stage, &plugin_id, &error);
+                add_error_trace(thread, &plugin_id, &error);
                 emit(
                     &events,
                     EngineEvent::MemberFailed {
@@ -1233,12 +1485,12 @@ async fn call_plugin(
                 break;
             }
             Some(Err(error)) => {
-                add_error_trace(thread, stage, &plugin_id, &error);
+                add_error_trace(thread, &plugin_id, &error);
                 emit(
                     &events,
                     EngineEvent::MemberFailed {
                         run_id: run_id.to_owned(),
-                        member_id: plugin_id,
+                        member_id: plugin_id.clone(),
                         error: error.to_string(),
                     },
                 );
@@ -1253,14 +1505,12 @@ async fn call_plugin(
     let module_response = ModuleResponse {
         content: response.content,
         module_id: plugin_id.clone(),
-        stage,
         tokens_in: response.tokens_in,
         tokens_out: response.tokens_out,
         latency_ms: response.latency_ms,
         metadata: response.metadata,
     };
     thread.add_trace(
-        stage,
         plugin_id.clone(),
         TraceAction::Run,
         module_response.latency_ms,
@@ -1290,6 +1540,17 @@ fn concat(responses: &[ModuleResponse]) -> ModuleResponse {
         .map(|response| response.module_id.as_str())
         .collect::<Vec<_>>()
         .join("+");
+    let mut metadata = Map::new();
+    metadata.insert("merge".into(), Value::String("concat".into()));
+    for response in responses {
+        if let Value::Object(map) = &response.metadata {
+            for (key, value) in map {
+                if key == "audio_path" || !metadata.contains_key(key) {
+                    metadata.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
     ModuleResponse {
         content,
         module_id: if module_id.is_empty() {
@@ -1297,14 +1558,13 @@ fn concat(responses: &[ModuleResponse]) -> ModuleResponse {
         } else {
             module_id
         },
-        stage: Stage::Process,
         tokens_in: responses.iter().map(|response| response.tokens_in).sum(),
         tokens_out: responses.iter().map(|response| response.tokens_out).sum(),
         latency_ms: responses
             .iter()
             .map(|response| response.latency_ms)
             .fold(0.0, f64::max),
-        metadata: json!({"merge": "concat"}),
+        metadata: Value::Object(metadata),
     }
 }
 
@@ -1322,7 +1582,6 @@ fn vote(responses: &[ModuleResponse]) -> ModuleResponse {
         .unwrap_or(0);
     let mut response = responses[winner].clone();
     response.module_id = "vote".into();
-    response.stage = Stage::Process;
     response.metadata = json!({"merge": "vote", "winner": winner});
     response
 }
@@ -1334,34 +1593,6 @@ fn normalize_vote(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn is_reflex_pass(content: &str) -> bool {
-    let stripped = content.trim();
-    if stripped.is_empty()
-        || matches!(
-            stripped.to_ascii_lowercase().as_str(),
-            "null" | "none" | "pass" | "escalate"
-        )
-    {
-        return true;
-    }
-    let Some(parsed) = parse_json_dict(stripped) else {
-        return false;
-    };
-    if parsed.get("escalate").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    for key in ["results", "tool_calls", "function_calls"] {
-        if parsed
-            .get(key)
-            .and_then(Value::as_array)
-            .is_some_and(|values| values.is_empty())
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn parse_json_dict(text: &str) -> Option<Map<String, Value>> {
@@ -1381,15 +1612,154 @@ fn parse_json_dict(text: &str) -> Option<Map<String, Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn reflex_pass_cases() {
-        assert!(is_reflex_pass(""));
-        assert!(is_reflex_pass("escalate"));
-        assert!(is_reflex_pass(r#"{"escalate": true}"#));
-        assert!(is_reflex_pass(r#"{"function_calls": []}"#));
-        assert!(!is_reflex_pass(r#"{"function_calls": [{"name":"x"}]}"#));
-        assert!(!is_reflex_pass("answer"));
+    use async_trait::async_trait;
+    use lightai_plugin::{GenerateRequest, GenerateResponse, HealthStatus, ModelPlugin};
+
+    struct ScriptedPlugin {
+        manifest: PluginManifest,
+        response: Result<String, String>,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ScriptedPlugin {
+        fn ok(id: &str, response: &str) -> (Arc<dyn ModelPlugin>, Arc<Mutex<Vec<String>>>) {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let plugin = Arc::new(Self {
+                manifest: PluginManifest::mock(id, response),
+                response: Ok(response.to_owned()),
+                seen: seen.clone(),
+            });
+            (plugin, seen)
+        }
+
+        fn fail(id: &str, error: &str) -> Arc<dyn ModelPlugin> {
+            Arc::new(Self {
+                manifest: PluginManifest::mock(id, error),
+                response: Err(error.to_owned()),
+                seen: Arc::new(Mutex::new(Vec::new())),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ModelPlugin for ScriptedPlugin {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+
+        async fn generate(
+            &self,
+            request: GenerateRequest,
+        ) -> Result<GenerateResponse, PluginError> {
+            if let Some(message) = request.messages.last() {
+                self.seen
+                    .lock()
+                    .expect("seen prompt lock")
+                    .push(message.content.clone());
+            }
+            match &self.response {
+                Ok(response) => Ok(GenerateResponse {
+                    content: response.clone(),
+                    tokens_in: 0,
+                    tokens_out: response.split_whitespace().count() as u64,
+                    latency_ms: 0.0,
+                    metadata: json!({"backend": "scripted"}),
+                }),
+                Err(error) => Err(PluginError::Backend(error.clone())),
+            }
+        }
+
+        async fn health(&self) -> HealthStatus {
+            HealthStatus::Healthy
+        }
+    }
+
+    fn test_engine() -> Engine {
+        let project = lightai_config::load_project_local(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../lightai.toml"
+        ))
+        .unwrap();
+        Engine::from_project(project).unwrap()
+    }
+
+    fn fan_in_graph(strategy: MergeStrategy, plugins: &[&str]) -> (GraphFile, String) {
+        let mut graph = GraphFile::new("fan-in", "Fan In");
+        let combine = graph.add_combine(strategy, [360.0, 120.0]);
+        for (index, plugin) in plugins.iter().enumerate() {
+            let node = graph.add_plugin(plugin, [150.0, 30.0 + index as f32 * 100.0]);
+            graph
+                .connect("input", &node, lightai_config::graph::PROMPT_PORT)
+                .unwrap();
+            graph
+                .connect(&node, &combine, lightai_config::graph::INPUT_PORT)
+                .unwrap();
+        }
+        graph
+            .connect(&combine, "result", lightai_config::graph::INPUT_PORT)
+            .unwrap();
+        (graph, combine)
+    }
+
+    #[tokio::test]
+    async fn runs_saved_graph_dataflow() {
+        let project = lightai_config::load_project_local(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../lightai.toml"
+        ))
+        .unwrap();
+        let engine = Engine::from_project(project).unwrap();
+        let mut graph = GraphFile::new("test-graph", "Test Graph");
+        let alpha = graph.add_plugin("mock_alpha", [200.0, 100.0]);
+        graph
+            .connect("input", &alpha, lightai_config::graph::PROMPT_PORT)
+            .unwrap();
+        graph
+            .connect(&alpha, "result", lightai_config::graph::INPUT_PORT)
+            .unwrap();
+        graph.validate().unwrap();
+        let mut thread = Thread::new();
+        let outcome = engine
+            .run_graph_cancellable(&mut thread, &graph, "hello", None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(outcome.response.content.contains("Alpha"));
+        assert_eq!(thread.latest_user_message(), "hello");
+    }
+
+    #[tokio::test]
+    async fn runs_fan_out_with_combine_node() {
+        let project = lightai_config::load_project_local(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../lightai.toml"
+        ))
+        .unwrap();
+        let engine = Engine::from_project(project).unwrap();
+        let mut graph = GraphFile::new("fan-out", "Fan Out");
+        let alpha = graph.add_plugin("mock_alpha", [160.0, 40.0]);
+        let beta = graph.add_plugin("mock_beta", [160.0, 180.0]);
+        let combine = graph.add_combine(MergeStrategy::Concat, [400.0, 110.0]);
+        for plugin in [&alpha, &beta] {
+            graph
+                .connect("input", plugin, lightai_config::graph::PROMPT_PORT)
+                .unwrap();
+            graph
+                .connect(plugin, &combine, lightai_config::graph::INPUT_PORT)
+                .unwrap();
+        }
+        graph
+            .connect(&combine, "result", lightai_config::graph::INPUT_PORT)
+            .unwrap();
+        graph.validate().unwrap();
+        let mut thread = Thread::new();
+        let outcome = engine
+            .run_graph_cancellable(&mut thread, &graph, "hello", None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(outcome.response.content.contains("Alpha"));
+        assert!(outcome.response.content.contains("Beta"));
     }
 
     #[test]
@@ -1404,7 +1774,6 @@ mod tests {
             ModuleResponse {
                 content: "yes".into(),
                 module_id: "a".into(),
-                stage: Stage::Process,
                 tokens_in: 0,
                 tokens_out: 0,
                 latency_ms: 0.0,
@@ -1413,7 +1782,6 @@ mod tests {
             ModuleResponse {
                 content: "yes.".into(),
                 module_id: "b".into(),
-                stage: Stage::Process,
                 tokens_in: 0,
                 tokens_out: 0,
                 latency_ms: 0.0,
@@ -1422,7 +1790,6 @@ mod tests {
             ModuleResponse {
                 content: "no".into(),
                 module_id: "c".into(),
-                stage: Stage::Process,
                 tokens_in: 0,
                 tokens_out: 0,
                 latency_ms: 0.0,
@@ -1430,5 +1797,309 @@ mod tests {
             },
         ];
         assert_eq!(vote(&responses).content, "yes");
+    }
+
+    #[tokio::test]
+    async fn graph_chain_passes_context_and_records_members() {
+        let mut engine = test_engine();
+        let (alpha, alpha_seen) = ScriptedPlugin::ok("alpha", "draft");
+        let (beta, beta_seen) = ScriptedPlugin::ok("beta", "final");
+        engine.registry.insert(alpha);
+        engine.registry.insert(beta);
+
+        let mut graph = GraphFile::new("chain", "Chain");
+        let alpha_node = graph.add_plugin("alpha", [160.0, 100.0]);
+        let beta_node = graph.add_plugin("beta", [360.0, 100.0]);
+        graph
+            .connect("input", &alpha_node, lightai_config::graph::PROMPT_PORT)
+            .unwrap();
+        graph
+            .connect("input", &beta_node, lightai_config::graph::PROMPT_PORT)
+            .unwrap();
+        graph
+            .connect(&alpha_node, &beta_node, lightai_config::graph::CONTEXT_PORT)
+            .unwrap();
+        graph
+            .connect(&beta_node, "result", lightai_config::graph::INPUT_PORT)
+            .unwrap();
+        graph.validate().unwrap();
+
+        let mut thread = Thread::new();
+        let outcome = engine
+            .run_graph_cancellable(&mut thread, &graph, "hello", None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.response.content, "final");
+        assert_eq!(outcome.response.module_id, "beta");
+        assert_eq!(outcome.members.len(), 2);
+        assert!(outcome
+            .members
+            .iter()
+            .all(|member| member.response.is_some()));
+        assert_eq!(alpha_seen.lock().unwrap().as_slice(), &["hello".to_owned()]);
+        let beta_prompt = &beta_seen.lock().unwrap()[0];
+        assert!(beta_prompt.contains("hello"), "{beta_prompt}");
+        assert!(beta_prompt.contains("Context from connected nodes:"));
+        assert!(beta_prompt.contains("[alpha]: draft"), "{beta_prompt}");
+        assert_eq!(thread.latest_user_message(), "hello");
+        assert_eq!(
+            thread.messages.last().unwrap().module_id.as_deref(),
+            Some("beta")
+        );
+        assert!(thread.traces.iter().any(|trace| trace.module_id == "alpha"));
+        assert!(thread.traces.iter().any(|trace| trace.module_id == "beta"));
+    }
+
+    #[tokio::test]
+    async fn graph_first_success_skips_failures_and_empty_outputs() {
+        let mut engine = test_engine();
+        engine
+            .registry
+            .insert(ScriptedPlugin::fail("broken", "boom"));
+        engine.registry.insert(ScriptedPlugin::ok("empty", "   ").0);
+        engine
+            .registry
+            .insert(ScriptedPlugin::ok("good", "usable").0);
+        let (graph, _) = fan_in_graph(MergeStrategy::FirstSuccess, &["broken", "empty", "good"]);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut thread = Thread::new();
+        let outcome = engine
+            .run_graph_cancellable(
+                &mut thread,
+                &graph,
+                "hello",
+                Some(tx),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.response.content, "usable");
+        let broken = outcome
+            .members
+            .iter()
+            .find(|member| member.plugin_id == "broken")
+            .unwrap();
+        assert!(broken.response.is_none());
+        assert!(broken.error.as_deref().unwrap().contains("boom"));
+        let good = outcome
+            .members
+            .iter()
+            .find(|member| member.plugin_id == "good")
+            .unwrap();
+        assert_eq!(good.response.as_ref().unwrap().content, "usable");
+
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::MemberFailed { member_id, .. } if member_id == "broken"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::MemberCompleted { member_id, .. } if member_id == "good"
+        )));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, EngineEvent::Merged { .. })));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, EngineEvent::RunFinished { .. })));
+    }
+
+    #[tokio::test]
+    async fn graph_concat_combines_successful_branches_only() {
+        let mut engine = test_engine();
+        engine
+            .registry
+            .insert(ScriptedPlugin::fail("broken", "boom"));
+        engine
+            .registry
+            .insert(ScriptedPlugin::ok("good", "usable").0);
+        let (graph, _) = fan_in_graph(MergeStrategy::Concat, &["broken", "good"]);
+        let mut thread = Thread::new();
+        let outcome = engine
+            .run_graph_cancellable(&mut thread, &graph, "hello", None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(outcome.response.content.contains("[good]: usable"));
+        assert!(!outcome.response.content.contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn graph_result_ignores_failed_direct_inputs() {
+        let mut engine = test_engine();
+        engine
+            .registry
+            .insert(ScriptedPlugin::fail("broken", "boom"));
+        engine
+            .registry
+            .insert(ScriptedPlugin::ok("good", "usable").0);
+        let mut graph = GraphFile::new("direct-result", "Direct Result");
+        for (index, plugin) in ["broken", "good"].iter().enumerate() {
+            let node = graph.add_plugin(plugin, [150.0, 30.0 + index as f32 * 100.0]);
+            graph
+                .connect("input", &node, lightai_config::graph::PROMPT_PORT)
+                .unwrap();
+            graph
+                .connect(&node, "result", lightai_config::graph::INPUT_PORT)
+                .unwrap();
+        }
+        let mut thread = Thread::new();
+        let outcome = engine
+            .run_graph_cancellable(&mut thread, &graph, "hello", None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.response.content, "usable");
+    }
+
+    #[tokio::test]
+    async fn graph_vote_and_best_of_use_merge_strategies() {
+        let mut engine = test_engine();
+        engine.registry.insert(ScriptedPlugin::ok("a", "yes").0);
+        engine.registry.insert(ScriptedPlugin::ok("b", "yes.").0);
+        engine.registry.insert(ScriptedPlugin::ok("c", "no").0);
+        let (graph, _) = fan_in_graph(MergeStrategy::Vote, &["a", "b", "c"]);
+        let mut thread = Thread::new();
+        let voted = engine
+            .run_graph_cancellable(&mut thread, &graph, "hello", None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(voted.response.content, "yes");
+        assert_eq!(voted.response.metadata["merge"], "vote");
+
+        let (judge, judge_seen) = ScriptedPlugin::ok(
+            "judge",
+            r#"```json
+{"winner": 1, "scores": [2, 9], "reason": "more complete"}
+```"#,
+        );
+        engine.registry.insert(judge);
+        engine
+            .registry
+            .insert(ScriptedPlugin::ok("first", "draft one").0);
+        engine
+            .registry
+            .insert(ScriptedPlugin::ok("second", "draft two").0);
+        let (mut graph, combine) = fan_in_graph(MergeStrategy::BestOf, &["first", "second"]);
+        if let Some(GraphNode::Combine { judge, .. }) = graph.node_mut(&combine) {
+            *judge = Some("judge".into());
+        }
+        let mut thread = Thread::new();
+        let best = engine
+            .run_graph_cancellable(&mut thread, &graph, "hello", None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(best.response.content, "draft two");
+        assert_eq!(best.response.metadata["merge"], "best_of");
+        assert_eq!(best.response.metadata["winner"], 1);
+        let judge_prompt = &judge_seen.lock().unwrap()[0];
+        assert!(
+            judge_prompt.contains("[first]: draft one"),
+            "{judge_prompt}"
+        );
+        assert!(
+            judge_prompt.contains("[second]: draft two"),
+            "{judge_prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn graph_synthesize_runs_synthesizer() {
+        let mut engine = test_engine();
+        engine.registry.insert(ScriptedPlugin::ok("a", "one").0);
+        engine.registry.insert(ScriptedPlugin::ok("b", "two").0);
+        let (synth, synth_seen) = ScriptedPlugin::ok("synth", "combined answer");
+        engine.registry.insert(synth);
+        let (mut graph, combine) = fan_in_graph(MergeStrategy::Synthesize, &["a", "b"]);
+        if let Some(GraphNode::Combine { synthesizer, .. }) = graph.node_mut(&combine) {
+            *synthesizer = Some("synth".into());
+        }
+        let mut thread = Thread::new();
+        let outcome = engine
+            .run_graph_cancellable(&mut thread, &graph, "hello", None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.response.content, "combined answer");
+        assert_eq!(outcome.response.metadata["merge"], "synthesize");
+        let synth_prompt = &synth_seen.lock().unwrap()[0];
+        assert!(synth_prompt.contains("[a]: one"), "{synth_prompt}");
+        assert!(synth_prompt.contains("[b]: two"), "{synth_prompt}");
+    }
+
+    #[tokio::test]
+    async fn graph_all_failed_inputs_return_error_and_run_failed_event() {
+        let mut engine = test_engine();
+        engine
+            .registry
+            .insert(ScriptedPlugin::fail("broken", "boom"));
+        let (graph, _) = fan_in_graph(MergeStrategy::Concat, &["broken"]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut thread = Thread::new();
+        let error = engine
+            .run_graph_cancellable(
+                &mut thread,
+                &graph,
+                "hello",
+                Some(tx),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("boom"), "{error}");
+        assert!(error.contains("all inputs failed"), "{error}");
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, EngineEvent::RunFailed { .. })));
+    }
+
+    #[tokio::test]
+    async fn runs_sample_saved_graphs() {
+        let engine = test_engine();
+        let fanout = engine.graph("demo-fanout").cloned().unwrap();
+        let mut thread = Thread::new();
+        let outcome = engine
+            .run_graph_cancellable(
+                &mut thread,
+                &fanout,
+                "hello",
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.response.content.contains("[mock_alpha]:"));
+        assert!(outcome.response.content.contains("[mock_beta]:"));
+
+        let chain = engine.graph("demo-chain").cloned().unwrap();
+        let mut thread = Thread::new();
+        let outcome = engine
+            .run_graph_cancellable(&mut thread, &chain, "hello", None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.response.module_id, "mock_beta");
+        assert!(outcome.response.content.contains("Beta"));
+    }
+
+    #[tokio::test]
+    async fn graph_cancellation_always_wins() {
+        let engine = test_engine();
+        let mut graph = GraphFile::new("cancel", "Cancel");
+        let node = graph.add_plugin("mock_alpha", [160.0, 100.0]);
+        graph
+            .connect("input", &node, lightai_config::graph::PROMPT_PORT)
+            .unwrap();
+        graph
+            .connect(&node, "result", lightai_config::graph::INPUT_PORT)
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut thread = Thread::new();
+        let error = engine
+            .run_graph_cancellable(&mut thread, &graph, "hello", None, cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, EngineError::Plugin(PluginError::Cancelled)));
     }
 }

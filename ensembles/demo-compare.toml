@@ -1,7 +1,6 @@
 [ensemble]
 id = "demo-compare"
 name = "Demo Compare"
-stage = "process"
 mode = "compare"
 merge = "none"
 description = "Run every member and return separate panes instead of a merged answer."

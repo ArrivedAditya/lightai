@@ -1,14 +1,14 @@
 # Needle 3 tool calling through the user's own Python/uv environment.
-# Disabled by default so the offline demo does not spawn a sidecar. Enable it in
-# the GUI or with `enabled = true` once cactus-compute is installed in your project.
+# Disabled by default so the offline demo does not spawn a sidecar during health
+# checks. Graph nodes and explicit CLI selections can run it regardless; set
+# `enabled = true` once cactus-compute is installed in your project.
 [plugin]
 id = "needle3"
-name = "Needle 3 Reflex"
+name = "Needle 3"
 version = "0.1.0"
 description = "CPU tool calling and structured extraction"
 vendor = "cactus"
-capabilities = ["reflex", "tool_calling", "extraction", "json"]
-stages = ["reflex"]
+capabilities = ["tool_calling", "extraction", "json"]
 streaming = false
 tools = true
 priority = 10
@@ -16,10 +16,9 @@ enabled = false
 
 [backend]
 kind = "cactus_sidecar"
-# Optional explicit command. If omitted, the resolver uses LIGHTAI_PYTHON,
-# <project>/.venv/bin/python, `uv run --project`, then python3.
+# Uses the project interpreter configured in lightai.toml or LIGHTAI_PYTHON.
+# Optional explicit command:
 # command = ["uv", "run", "--project", "~/lightai-python", "python", "-m", "lightai_sidecar"]
-project = "~/lightai-python"
 cactus_mode = "complete"
 max_new_tokens = 512
 timeout_seconds = 300

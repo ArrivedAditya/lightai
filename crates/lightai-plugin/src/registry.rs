@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use futures_util::future::join_all;
 use lightai_config::{PluginManifest, SidecarSettings};
-use lightai_core::Stage;
 
 use crate::{build_plugin, HealthStatus, ModelPlugin, PluginError};
 
@@ -74,15 +73,27 @@ impl PluginRegistry {
         plugins
     }
 
-    /// Plugins that declare a stage. Disabled plugins are excluded by default.
-    pub fn by_stage(&self, stage: Stage, enabled_only: bool) -> Vec<Arc<dyn ModelPlugin>> {
+    /// Enabled plugins in registry order.
+    pub fn enabled(&self) -> Vec<Arc<dyn ModelPlugin>> {
         self.list()
             .into_iter()
-            .filter(|plugin| plugin.manifest().plugin.stages.contains(&stage))
             .filter(|plugin| {
-                !enabled_only
-                    || (plugin.manifest().plugin.enabled
-                        && !self.disabled.contains(&plugin.manifest().plugin.id))
+                plugin.manifest().plugin.enabled
+                    && !self.disabled.contains(&plugin.manifest().plugin.id)
+            })
+            .collect()
+    }
+
+    /// Display names, preferring a model ID reported by the backend.
+    pub fn plugin_display_names(&self) -> BTreeMap<String, String> {
+        self.list()
+            .into_iter()
+            .map(|plugin| {
+                let manifest = plugin.manifest();
+                let name = plugin
+                    .resolved_model()
+                    .unwrap_or_else(|| manifest.plugin.name.clone());
+                (manifest.plugin.id.clone(), name)
             })
             .collect()
     }
@@ -140,21 +151,15 @@ mod tests {
     use lightai_config::PluginManifest;
 
     #[test]
-    fn sorts_and_filters_by_stage() {
+    fn sorts_plugins_by_priority() {
         let mut a = PluginManifest::mock("a", "a");
         a.plugin.priority = 1;
-        a.plugin.stages = vec![Stage::Process];
         let mut b = PluginManifest::mock("b", "b");
         b.plugin.priority = 10;
-        b.plugin.stages = vec![Stage::Move];
         let registry =
             PluginRegistry::from_manifests(&[a, b], &SidecarSettings::default()).expect("registry");
         assert_eq!(registry.list()[0].manifest().plugin.id, "b");
-        assert_eq!(registry.by_stage(Stage::Process, true).len(), 1);
-        assert_eq!(
-            registry.by_stage(Stage::Move, true)[0].manifest().plugin.id,
-            "b"
-        );
+        assert_eq!(registry.enabled().len(), 2);
     }
 
     #[tokio::test]
@@ -165,6 +170,6 @@ mod tests {
         registry.set_enabled("a", false).unwrap();
         let health = registry.health_check_all().await;
         assert_eq!(health["a"], HealthStatus::Disabled);
-        assert!(registry.by_stage(Stage::Process, true).is_empty());
+        assert!(registry.enabled().is_empty());
     }
 }

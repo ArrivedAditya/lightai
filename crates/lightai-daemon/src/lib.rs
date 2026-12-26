@@ -10,7 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use lightai_core::{MergeStrategy, Stage};
+use lightai_core::MergeStrategy;
 use lightai_engine::{EngineEvent, RunOverrides};
 use lightai_runtime::LightAi;
 use serde::{Deserialize, Serialize};
@@ -122,14 +122,19 @@ async fn health(State(ai): State<Shared>) -> impl IntoResponse {
 
 async fn list_plugins(State(ai): State<Shared>) -> impl IntoResponse {
     let ai = ai.read().await;
+    let _ = ai.health().await;
+    let names = ai.plugin_display_names();
     let plugins: Vec<Value> = ai
         .plugins()
         .iter()
         .map(|manifest| {
+            let name = names
+                .get(&manifest.plugin.id)
+                .cloned()
+                .unwrap_or_else(|| manifest.plugin.name.clone());
             json!({
                 "id": manifest.plugin.id,
-                "name": manifest.plugin.name,
-                "stages": manifest.plugin.stages,
+                "name": name,
                 "capabilities": manifest.plugin.capabilities,
                 "enabled": manifest.plugin.enabled,
                 "kind": manifest.backend.kind,
@@ -293,9 +298,4 @@ fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
-}
-
-/// Re-export stages so embedding binaries can render the daemon status.
-pub fn stages() -> [Stage; 4] {
-    Stage::ALL
 }

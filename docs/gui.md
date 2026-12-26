@@ -56,7 +56,7 @@ flat (no stage groups).
   `graphs/`) with nodes, positions, edges, and combine settings. **New** starts a blank
   Input → Result graph. Click a saved graph in the sidebar to reopen it; graphs are loaded from
   every configured `graph_dirs` directory.
-- Legacy ensemble presets remain available to the CLI and TUI; the GUI does not toggle
+- Legacy ensemble presets remain available to the CLI; the GUI does not toggle
   combinations or edit ensembles directly.
 
 ## Running
@@ -105,5 +105,4 @@ GPUI uses Wayland or X11 directly. A headless CI can build the crate; smoke test
 - Graph schema and validation live in `lightai-config::graph`; execution lives in
   `lightai-engine`; GPUI only edits and renders the shared model.
 - Engine events cross from Tokio to GPUI through `tokio::sync::mpsc`; the UI task calls `cx.notify()`.
-- The GUI and CLI/TUI share `lightai-runtime`, so the same plugin manifests and sidecars are used.
-- For terminals, use the Ratatui TUI documented in [docs/tui.md](tui.md).
+- The GUI and CLI share `lightai-runtime`, so the same plugin manifests and sidecars are used.

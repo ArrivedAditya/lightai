@@ -1,0 +1,47 @@
+version = 1
+
+[graph]
+id = "demo-chain"
+name = "Demo Chain"
+version = 1
+description = "Chain mock_alpha into mock_beta so each plugin sees the prior response."
+
+[[nodes]]
+kind = "input"
+id = "input"
+position = [50.0, 170.0]
+
+[[nodes]]
+kind = "plugin"
+id = "mock_alpha"
+plugin_id = "mock_alpha"
+position = [250.0, 150.0]
+
+[[nodes]]
+kind = "plugin"
+id = "mock_beta"
+plugin_id = "mock_beta"
+position = [465.0, 150.0]
+
+[[nodes]]
+kind = "result"
+id = "result"
+position = [680.0, 170.0]
+
+[[edges]]
+from = "input"
+from_port = "text"
+to = "mock_alpha"
+to_port = "prompt"
+
+[[edges]]
+from = "mock_alpha"
+from_port = "text"
+to = "mock_beta"
+to_port = "prompt"
+
+[[edges]]
+from = "mock_beta"
+from_port = "text"
+to = "result"
+to_port = "text"

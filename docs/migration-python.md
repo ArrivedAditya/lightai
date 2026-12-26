@@ -36,10 +36,10 @@ lightai run "prompt" --config legacy/python/lightai.example.yaml --trace
 | :--- | :--- |
 | `name` | project `name` |
 | `default_process_mode` | default ensemble `mode` |
-| `default_processor_id` | first member of the default process ensemble |
+| `default_processor_id` | default plugin (moved first in the default ensemble) |
 | `modules[].id` | `plugin.id` |
 | `modules[].name` | `plugin.name` |
-| `modules[].stage` | `plugin.stages = [stage]` |
+| `modules[].stage` | ignored; every enabled module is an independent plugin |
 | `modules[].adapter` | `backend.kind` |
 | `modules[].model` | `backend.model` |
 | `modules[].base_url` | `backend.base_url` |
@@ -60,6 +60,9 @@ The legacy `cactus` adapter becomes `cactus_sidecar` with
 
 - **Python is not bundled.** Cactus, Hugging Face, and torch plugins require the user's own
   `uv` project. `lightai doctor` reports the resolved interpreter and the install command.
+- **The stage pipeline is gone.** `sense`/`reflex`/`process`/`move` categories from the
+  Python reference are dropped; all imported modules become independent plugins that can run
+  alone or in any combination.
 - **`compare` mode is new.** It returns per-member outputs and requires `merge = "none"`.
 - **`race` and `best_of` are new.**
 - **Plugin manifests replace inline module configuration.** One file per plugin; presets are

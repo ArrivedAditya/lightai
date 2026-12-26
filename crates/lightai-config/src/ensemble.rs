@@ -1,6 +1,6 @@
-//! Ensemble presets: how plugins are combined at a stage.
+//! Ensemble presets: how plugins are combined in one run.
 
-use lightai_core::{CombineMode, MergeStrategy, Stage};
+use lightai_core::{CombineMode, MergeStrategy};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -10,10 +10,6 @@ fn default_true() -> bool {
 
 fn default_weight() -> f64 {
     1.0
-}
-
-fn default_process_stage() -> Stage {
-    Stage::Process
 }
 
 /// How a member overrides its plugin defaults for one ensemble.
@@ -48,8 +44,6 @@ pub struct EnsembleMember {
 pub struct EnsembleMeta {
     pub id: String,
     pub name: String,
-    #[serde(default = "default_process_stage")]
-    pub stage: Stage,
     #[serde(default)]
     pub mode: CombineMode,
     #[serde(default)]
@@ -104,7 +98,6 @@ mod tests {
 [ensemble]
 id = "crew"
 name = "Crew"
-stage = "process"
 mode = "parallel"
 merge = "synthesize"
 synthesizer = "voice"

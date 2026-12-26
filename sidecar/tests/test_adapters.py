@@ -18,7 +18,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lightai_sidecar.adapters.cactus import CactusAdapter  # noqa: E402
+from lightai_sidecar.adapters.cactus import RESPOND_TOOL, CactusAdapter  # noqa: E402
+from lightai_sidecar.adapters.paradee import ParadeeAdapter  # noqa: E402
 from lightai_sidecar.adapters.rwkv import RwkvAdapter  # noqa: E402
 from lightai_sidecar.protocol import Session, build_adapter  # noqa: E402
 
@@ -26,8 +27,9 @@ from lightai_sidecar.protocol import Session, build_adapter  # noqa: E402
 class FakeOpenAiServer:
     """Minimal OpenAI-compatible server for the RWKV adapter tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, models: list[str] | None = None) -> None:
         self.requests: list[tuple[str, dict[str, Any]]] = []
+        self.models = models or ["rwkv7-g1m"]
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -48,7 +50,10 @@ class FakeOpenAiServer:
                         200,
                         {
                             "object": "list",
-                            "data": [{"id": "rwkv7-g1m", "object": "model"}],
+                            "data": [
+                                {"id": model, "object": "model"}
+                                for model in outer.models
+                            ],
                         },
                     )
                 else:
@@ -129,6 +134,9 @@ def test_build_adapter_selects_presets() -> None:
     assert isinstance(build_adapter({"module": "lightai_sidecar.adapters.rwkv"}), RwkvAdapter)
     assert isinstance(build_adapter({"kind": "cactus_sidecar"}), CactusAdapter)
     assert isinstance(build_adapter({"entrypoint": "cactus"}), CactusAdapter)
+    assert isinstance(build_adapter({"kind": "paradee_sidecar"}), ParadeeAdapter)
+    assert isinstance(build_adapter({"entrypoint": "paradee"}), ParadeeAdapter)
+    assert isinstance(build_adapter({"module": "lightai_sidecar.adapters.paradee"}), ParadeeAdapter)
 
 
 def test_session_initialize_reports_rwkv_adapter() -> None:
@@ -215,6 +223,44 @@ def test_rwkv_streams_with_low_reasoning(fake_openai: FakeOpenAiServer) -> None:
     )
 
 
+def test_rwkv_health_reports_server_model_name() -> None:
+    server = FakeOpenAiServer(models=["rwkv-g1m-server"])
+    try:
+        session = Session()
+        session.initialize(
+            {
+                "protocol": 1,
+                "config": {
+                    "kind": "rwkv_sidecar",
+                    "base_url": server.base_url,
+                    "model": "rwkv7-g1m",
+                    "reasoning_effort": "low",
+                },
+            }
+        )
+        health = session.health()
+        assert health["status"] == "healthy"
+        assert health["model"] == "rwkv-g1m-server"
+        assert "model=rwkv-g1m-server" in health["detail"]
+        assert session.adapter.resolved_model == "rwkv-g1m-server"
+    finally:
+        server.close()
+
+
+def test_rwkv_health_prefers_configured_model_when_listed() -> None:
+    server = FakeOpenAiServer(models=["other-model", "rwkv7-g1m"])
+    try:
+        adapter = RwkvAdapter(
+            {"base_url": server.base_url, "model": "rwkv7-g1m"}
+        )
+        status, detail = adapter.health()
+        assert status == "healthy"
+        assert detail == f"{server.base_url}/v1 model=rwkv7-g1m"
+        assert adapter.resolved_model == "rwkv7-g1m"
+    finally:
+        server.close()
+
+
 def test_rwkv_reports_missing_openai(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter = RwkvAdapter({"base_url": "http://127.0.0.1:1"})
 
@@ -294,8 +340,9 @@ def test_cactus_complete_extracts_content_and_reuses_agent(
     assert len(FakeCactusAgent.instances) == 1
     agent = FakeCactusAgent.instances[0]
     assert agent.kwargs == {
-        "tools": [],
+        "tools": [RESPOND_TOOL],
         "stateless": True,
+        "auto_date": False,
         "system": "Extract JSON.",
         "weights": "needle3.cact",
     }
@@ -320,7 +367,8 @@ def test_cactus_complete_extracts_content_and_reuses_agent(
 
 def test_cactus_run_mode_and_json_envelope(fake_cactus: Any) -> None:
     del fake_cactus
-    FakeCactusAgent.raw_result = {"function_calls": []}
+    tool_call = {"name": "lookup", "arguments": {"query": "rust"}}
+    FakeCactusAgent.raw_result = {"function_calls": [tool_call]}
     adapter = CactusAdapter(
         {
             "cactus_mode": "run",
@@ -333,12 +381,46 @@ def test_cactus_run_mode_and_json_envelope(fake_cactus: Any) -> None:
         {},
         emitted.append,
     )
-    assert result["content"] == '{"function_calls": []}'
-    assert emitted == ['{"function_calls": []}']
+    assert json.loads(result["content"]) == {"function_calls": [tool_call]}
+    assert emitted == [result["content"]]
     agent = FakeCactusAgent.instances[0]
-    assert agent.kwargs["tools"] == [{"name": "lookup"}]
+    assert agent.kwargs["tools"] == [{"name": "lookup"}, RESPOND_TOOL]
     assert agent.run_calls == [("Call a tool", 512)]
     assert adapter.health() == ("healthy", "cactus-compute available")
+
+
+def test_cactus_extracts_respond_tool_and_rejects_empty_result(
+    fake_cactus: Any,
+) -> None:
+    del fake_cactus
+    FakeCactusAgent.raw_result = {
+        "type": "call",
+        "function_calls": [
+            {"name": "respond", "arguments": {"answer": "plain answer"}}
+        ],
+        "reasoning": "answered directly",
+    }
+    adapter = CactusAdapter({})
+    emitted: list[str] = []
+    result = adapter.generate(
+        [{"role": "user", "content": "Answer briefly"}],
+        {},
+        emitted.append,
+    )
+    assert result["content"] == "plain answer"
+    assert emitted == ["plain answer"]
+
+    FakeCactusAgent.raw_result = {
+        "type": "call",
+        "function_calls": [],
+        "reasoning": "no tools declared",
+    }
+    with pytest.raises(RuntimeError, match="no textual response: no tools declared"):
+        adapter.generate(
+            [{"role": "user", "content": "Answer briefly"}],
+            {},
+            lambda _: None,
+        )
 
 
 def test_cactus_reports_missing_module(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -347,3 +429,66 @@ def test_cactus_reports_missing_module(monkeypatch: pytest.MonkeyPatch) -> None:
     status, detail = adapter.health()
     assert status == "unreachable"
     assert "cactus-compute is not installed" in detail
+
+
+def test_paradee_synthesizes_audio_and_preserves_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import types
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    written: list[tuple[str, Any, int]] = []
+
+    class FakeParadee:
+        def __call__(self, text: str, voice: str = "af_heart", speed: float = 1.0) -> Any:
+            calls.append((text, {"voice": voice, "speed": speed}))
+            return [0.0, 0.1, -0.1]
+
+    fake_paradee = types.SimpleNamespace(Paradee=FakeParadee, SAMPLE_RATE=24000)
+    fake_soundfile = types.SimpleNamespace(
+        write=lambda path, audio, sr: written.append((path, audio, sr))
+    )
+    monkeypatch.setitem(sys.modules, "paradee", fake_paradee)
+    monkeypatch.setitem(sys.modules, "soundfile", fake_soundfile)
+
+    adapter = ParadeeAdapter(
+        {
+            "paradee_voice": "bf_isabella",
+            "paradee_speed": 1.1,
+            "paradee_output_dir": str(tmp_path),
+        }
+    )
+    assert adapter.health() == (
+        "healthy",
+        "paradee ready voice=bf_isabella speed=1.1",
+    )
+
+    deltas: list[str] = []
+    result = adapter.generate(
+        [{"role": "user", "content": "Hello from Paradee."}],
+        {},
+        deltas.append,
+    )
+    assert result["content"] == "Hello from Paradee."
+    assert deltas == ["Hello from Paradee."]
+    assert result["metadata"]["backend"] == "paradee"
+    assert result["metadata"]["voice"] == "bf_isabella"
+    assert result["metadata"]["speed"] == 1.1
+    assert result["metadata"]["sample_rate"] == 24000
+    assert calls == [("Hello from Paradee.", {"voice": "bf_isabella", "speed": 1.1})]
+    assert len(written) == 1
+    out_path, audio, sr = written[0]
+    assert Path(out_path).parent == tmp_path
+    assert Path(out_path).suffix == ".wav"
+    assert audio == [0.0, 0.1, -0.1]
+    assert sr == 24000
+    assert result["metadata"]["audio_path"] == out_path
+
+
+def test_paradee_reports_missing_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "paradee", None)
+    adapter = ParadeeAdapter({})
+    status, detail = adapter.health()
+    assert status == "unreachable"
+    assert "paradee is not installed" in detail
+    assert "sahilmahendrakar/paradee" in detail

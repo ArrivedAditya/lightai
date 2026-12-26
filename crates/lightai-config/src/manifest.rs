@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use lightai_core::Stage;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -37,16 +36,19 @@ pub enum AdapterKind {
     /// Preset of `python_sidecar` that uses the official `openai` Python
     /// package to talk to an RWKV-7 G1m server.
     RwkvSidecar,
+    /// Preset of `python_sidecar` for Paradee 1.3 text-to-speech.
+    ParadeeSidecar,
 }
 
 impl AdapterKind {
-    pub const ALL: [AdapterKind; 6] = [
+    pub const ALL: [AdapterKind; 7] = [
         AdapterKind::OpenAiCompat,
         AdapterKind::Mock,
         AdapterKind::StripThink,
         AdapterKind::PythonSidecar,
         AdapterKind::CactusSidecar,
         AdapterKind::RwkvSidecar,
+        AdapterKind::ParadeeSidecar,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -57,6 +59,7 @@ impl AdapterKind {
             AdapterKind::PythonSidecar => "python_sidecar",
             AdapterKind::CactusSidecar => "cactus_sidecar",
             AdapterKind::RwkvSidecar => "rwkv_sidecar",
+            AdapterKind::ParadeeSidecar => "paradee_sidecar",
         }
     }
 }
@@ -74,8 +77,6 @@ pub struct PluginMeta {
     pub vendor: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub stages: Vec<Stage>,
     #[serde(default)]
     pub streaming: bool,
     #[serde(default)]
@@ -153,6 +154,14 @@ pub struct BackendConfig {
     #[serde(default)]
     pub reasoning_budget: Option<i64>,
 
+    // Paradee 1.3 TTS voice adapter
+    #[serde(default)]
+    pub paradee_voice: Option<String>,
+    #[serde(default)]
+    pub paradee_speed: Option<f64>,
+    #[serde(default)]
+    pub paradee_output_dir: Option<PathBuf>,
+
     /// Adapter-specific extension values.
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -183,6 +192,9 @@ impl BackendConfig {
             reasoning_effort: None,
             thinking: None,
             reasoning_budget: None,
+            paradee_voice: None,
+            paradee_speed: None,
+            paradee_output_dir: None,
             extra: BTreeMap::new(),
         }
     }
@@ -248,7 +260,6 @@ impl PluginManifest {
                 description: String::new(),
                 vendor: default_vendor(),
                 capabilities: Vec::new(),
-                stages: vec![Stage::Process],
                 streaming: false,
                 tools: false,
                 priority: 0,
@@ -264,14 +275,6 @@ impl PluginManifest {
             ui: UiHints::default(),
         }
     }
-
-    pub fn stage(&self) -> Option<Stage> {
-        self.plugin.stages.first().copied()
-    }
-
-    pub fn supports_stage(&self, stage: Stage) -> bool {
-        self.plugin.stages.contains(&stage)
-    }
 }
 
 #[cfg(test)]
@@ -285,7 +288,6 @@ mod tests {
 id = "demo"
 name = "Demo"
 capabilities = ["general"]
-stages = ["process"]
 
 [backend]
 kind = "mock"

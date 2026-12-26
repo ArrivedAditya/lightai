@@ -63,6 +63,7 @@ class RwkvAdapter:
         budget = config.get("reasoning_budget")
         self.reasoning_budget = None if budget is None else int(budget)
         self._client_obj: Any = None
+        self.resolved_model: str | None = None
 
     @staticmethod
     def _openai() -> Any:
@@ -91,10 +92,16 @@ class RwkvAdapter:
         except Exception as exc:  # noqa: BLE001 - report environment failures
             return "unreachable", str(exc)
         try:
-            client.models.list()
+            models = client.models.list()
         except Exception as exc:  # noqa: BLE001 - report server failures
             return "unreachable", f"{type(exc).__name__}: {exc}"
-        return "healthy", f"{self.base_url} model={self.model}"
+        data = getattr(models, "data", None) or []
+        ids = [str(item.id) for item in data if getattr(item, "id", None)]
+        if ids:
+            self.resolved_model = (
+                self.model if self.model in ids else ids[0]
+            )
+        return "healthy", f"{self.base_url} model={self.resolved_model or self.model}"
 
     def _extra_body(self) -> dict[str, Any]:
         extra: dict[str, Any] = {}
@@ -162,9 +169,13 @@ class RwkvAdapter:
         reasoning_parts: list[str] = []
         tokens_in = 0
         tokens_out = 0
+        response_model: str | None = None
 
         stream = client.chat.completions.create(**kwargs)
         for chunk in stream:
+            chunk_model = getattr(chunk, "model", None)
+            if chunk_model:
+                response_model = str(chunk_model)
             usage = getattr(chunk, "usage", None)
             if usage is not None:
                 prompt_tokens = _field(usage, "prompt_tokens")
@@ -194,10 +205,12 @@ class RwkvAdapter:
             tokens_in = _estimate_tokens(messages)
         if not tokens_out:
             tokens_out = len(content.split())
+        model_name = response_model or self.resolved_model or self.model
+        self.resolved_model = model_name
         metadata: dict[str, Any] = {
             "backend": "rwkv",
             "adapter": self.name,
-            "model": self.model,
+            "model": model_name,
             "base_url": self.base_url,
             "reasoning_effort": self.reasoning_effort,
             "thinking": self.thinking,

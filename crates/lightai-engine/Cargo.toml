@@ -1,6 +1,6 @@
 [package]
 name = "lightai-engine"
-description = "Sense, reflex, process, and move pipeline with ensembles for LightAI"
+description = "Plugin execution, ensemble modes, and merges for LightAI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,3 +18,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

@@ -1,5 +1,6 @@
 //! Adapter for any OpenAI-compatible `/v1/chat/completions` server.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_stream::try_stream;
@@ -26,6 +27,7 @@ pub struct OpenAiCompatPlugin {
     reasoning_effort: Option<String>,
     thinking: Option<bool>,
     reasoning_budget: Option<i64>,
+    resolved_model: Mutex<Option<String>>,
 }
 
 impl OpenAiCompatPlugin {
@@ -58,6 +60,7 @@ impl OpenAiCompatPlugin {
                 .map(str::to_ascii_lowercase),
             thinking: backend.thinking,
             reasoning_budget: backend.reasoning_budget,
+            resolved_model: Mutex::new(None),
             client,
             manifest,
         })
@@ -124,10 +127,24 @@ impl OpenAiCompatPlugin {
         format!("{}/v1/models", self.base_url)
     }
 
+    fn set_resolved_model(&self, model: Option<String>) {
+        if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
+            if let Ok(mut slot) = self.resolved_model.lock() {
+                *slot = Some(model);
+            }
+        }
+    }
+
     fn metadata(&self, reasoning: Option<&str>) -> Value {
+        let model = self
+            .resolved_model
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .unwrap_or_else(|| self.model.clone());
         let mut metadata = json!({
             "backend": "openai_compat",
-            "model": self.model,
+            "model": model,
             "reasoning_effort": self.reasoning_effort,
         });
         if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
@@ -153,6 +170,13 @@ fn estimate_tokens(messages: &[lightai_core::PromptMessage]) -> u64 {
 impl ModelPlugin for OpenAiCompatPlugin {
     fn manifest(&self) -> &PluginManifest {
         &self.manifest
+    }
+
+    fn resolved_model(&self) -> Option<String> {
+        self.resolved_model
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, PluginError> {
@@ -182,6 +206,11 @@ impl ModelPlugin for OpenAiCompatPlugin {
         }
         let data: Value = serde_json::from_str(&body)
             .map_err(|error| PluginError::InvalidResponse(error.to_string()))?;
+        self.set_resolved_model(
+            data.get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        );
         let content = data
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
@@ -243,7 +272,8 @@ impl ModelPlugin for OpenAiCompatPlugin {
             )));
         }
 
-        let model = self.model.clone();
+        let configured_model = self.model.clone();
+        let resolved_model = self.resolved_model();
         let reasoning_effort = self.reasoning_effort.clone();
         let cancel = request.cancel.clone();
         let estimated_in = estimate_tokens(&request.messages);
@@ -255,6 +285,7 @@ impl ModelPlugin for OpenAiCompatPlugin {
             let mut tokens_in = 0u64;
             let mut tokens_out = 0u64;
             let mut finished = false;
+            let mut resolved_model = resolved_model;
 
             while let Some(chunk) = bytes.next().await {
                 if cancel.is_cancelled() {
@@ -280,6 +311,11 @@ impl ModelPlugin for OpenAiCompatPlugin {
                     let Ok(value) = serde_json::from_str::<Value>(data) else {
                         continue;
                     };
+                    if let Some(model) = value.get("model").and_then(Value::as_str) {
+                        if !model.is_empty() {
+                            resolved_model = Some(model.to_owned());
+                        }
+                    }
                     if let Some(delta) = value
                         .pointer("/choices/0/delta/content")
                         .and_then(Value::as_str)
@@ -315,6 +351,7 @@ impl ModelPlugin for OpenAiCompatPlugin {
             if tokens_out == 0 {
                 tokens_out = content.split_whitespace().count() as u64;
             }
+            let model = resolved_model.unwrap_or(configured_model);
             let mut metadata = json!({
                 "backend": "openai_compat",
                 "model": model,
@@ -350,7 +387,11 @@ impl ModelPlugin for OpenAiCompatPlugin {
         )
         .await;
         match result {
-            Ok(Ok(response)) if response.status().is_success() => HealthStatus::Healthy,
+            Ok(Ok(response)) if response.status().is_success() => {
+                let value = response.json::<Value>().await.unwrap_or(Value::Null);
+                self.set_resolved_model(model_from_list(&value, &self.model));
+                HealthStatus::Healthy
+            }
             Ok(Ok(response)) => HealthStatus::Unreachable {
                 reason: format!("HTTP {}", response.status().as_u16()),
             },
@@ -362,6 +403,18 @@ impl ModelPlugin for OpenAiCompatPlugin {
             },
         }
     }
+}
+
+fn model_from_list(value: &Value, preferred: &str) -> Option<String> {
+    let models = value.get("data")?.as_array()?;
+    let ids: Vec<&str> = models
+        .iter()
+        .filter_map(|model| model.get("id").and_then(Value::as_str))
+        .collect();
+    ids.iter()
+        .find(|id| **id == preferred)
+        .or_else(|| ids.first())
+        .map(|id| (*id).to_owned())
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -428,6 +481,81 @@ mod tests {
         assert_eq!(metadata["reasoning_effort"], json!("low"));
         let metadata = plugin.metadata(None);
         assert!(metadata.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn picks_server_model_preferring_configured_id() {
+        let list = json!({"data": [{"id": "other"}, {"id": "configured"}]});
+        assert_eq!(
+            model_from_list(&list, "configured").as_deref(),
+            Some("configured")
+        );
+        assert_eq!(model_from_list(&list, "missing").as_deref(), Some("other"));
+        assert_eq!(model_from_list(&json!({}), "configured"), None);
+    }
+
+    #[tokio::test]
+    async fn health_discovers_server_model_for_display_names() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake server");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = socket.read(&mut buffer).await.expect("read request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = r#"{"object":"list","data":[{"id":"server-rwkv-model","object":"model"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        });
+
+        let mut manifest = PluginManifest::mock("rwkv", "RWKV Manifest Name");
+        manifest.plugin.name = "RWKV Manifest Name".into();
+        manifest.backend.kind = lightai_config::AdapterKind::OpenAiCompat;
+        manifest.backend.base_url = Some(format!("http://{addr}"));
+        manifest.backend.model = Some("configured-rwkv".into());
+        let registry = crate::registry::PluginRegistry::from_manifests(
+            &[manifest],
+            &lightai_config::SidecarSettings::default(),
+        )
+        .expect("registry");
+        assert_eq!(
+            registry
+                .plugin_display_names()
+                .get("rwkv")
+                .map(String::as_str),
+            Some("RWKV Manifest Name")
+        );
+
+        let health = registry.health_check_all().await;
+        assert_eq!(health["rwkv"], HealthStatus::Healthy);
+        assert_eq!(
+            registry
+                .plugin_display_names()
+                .get("rwkv")
+                .map(String::as_str),
+            Some("server-rwkv-model")
+        );
+        server.await.expect("server task");
     }
 
     #[test]

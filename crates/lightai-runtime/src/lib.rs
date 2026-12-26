@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use lightai_config::{ConfigError, EnsembleFile, PluginManifest, ProjectConfig};
+use lightai_config::{ConfigError, EnsembleFile, GraphFile, PluginManifest, ProjectConfig};
 use lightai_core::{Role, Thread};
 use lightai_engine::{Engine, EngineError, EngineEvent, RunOutcome, RunOverrides};
 use lightai_plugin::{HealthStatus, PluginError};
@@ -62,6 +62,18 @@ impl LightAi {
         &self.engine.ensembles
     }
 
+    pub fn graphs(&self) -> &[GraphFile] {
+        &self.engine.graphs
+    }
+
+    pub fn graph(&self, id: &str) -> Option<&GraphFile> {
+        self.engine.graph(id)
+    }
+
+    pub fn plugin_display_names(&self) -> BTreeMap<String, String> {
+        self.engine.plugin_display_names()
+    }
+
     pub async fn health(&self) -> BTreeMap<String, HealthStatus> {
         self.engine.registry.health_check_all().await
     }
@@ -113,9 +125,24 @@ impl LightAi {
         events: Option<UnboundedSender<EngineEvent>>,
         cancel: CancellationToken,
     ) -> Result<RunOutcome, LightAiError> {
-        thread.add_message(Role::User, prompt.into(), None, None);
+        thread.add_message(Role::User, prompt.into(), None);
         self.engine
             .run_cancellable(thread, overrides, events, cancel)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Run a saved or in-memory dataflow graph over a borrowed Thread.
+    pub async fn graph_with_events_in_thread(
+        &self,
+        thread: &mut Thread,
+        graph: &GraphFile,
+        prompt: impl Into<String>,
+        events: Option<UnboundedSender<EngineEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, LightAiError> {
+        self.engine
+            .run_graph_cancellable(thread, graph, prompt, events, cancel)
             .await
             .map_err(Into::into)
     }

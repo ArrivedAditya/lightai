@@ -5,14 +5,16 @@
 # sidecar plugins once your uv project is ready.
 
 name = "lightai-demo"
-default_process_ensemble = "demo-parallel"
-default_process_mode = "parallel"
+default_ensemble = "demo-parallel"
+default_mode = "parallel"
 
 plugin_dirs = ["plugins"]
 ensemble_dirs = ["ensembles"]
 
 [sidecar]
-# Explicit interpreter; takes precedence over all automatic resolution.
+# Explicit interpreter; relative paths are resolved against this project.
+# The workspace virtualenv contains cactus-compute and Paradee voice support.
+python = ".venv/bin/python"
 # python = "~/.local/share/uv/python/cpython-3.14/bin/python"
 # User-owned uv project that contains cactus-compute or your own Python plugins.
 # project = "~/lightai-python"

@@ -1,7 +1,6 @@
 [ensemble]
 id = "demo-sequential"
 name = "Demo Sequential"
-stage = "process"
 mode = "sequential"
 merge = "none"
 description = "Chain processors so each refines the previous draft."

@@ -1,10 +1,10 @@
 //! `lightai` command-line interface.
 
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use lightai_core::{CombineMode, Stage, Thread};
+use lightai_core::{CombineMode, Thread};
 use lightai_engine::RunOverrides;
 use lightai_plugin::resolve_command;
 use lightai_runtime::LightAi;
@@ -26,10 +26,8 @@ struct Cli {
 enum Command {
     /// Run one stimulus through the pipeline.
     Run(RunArgs),
-    /// Start an interactive multi-turn chat (Ratatui TUI on a terminal).
+    /// Start an interactive multi-turn chat.
     Chat(ChatArgs),
-    /// Launch the Ratatui terminal UI.
-    Tui(ChatArgs),
     /// Inspect registered plugins.
     Plugins {
         #[command(subcommand)]
@@ -100,9 +98,6 @@ struct ChatArgs {
     plugins: Vec<String>,
     #[arg(long, short)]
     trace: bool,
-    /// Use the plain line-based chat instead of the Ratatui TUI.
-    #[arg(long)]
-    plain: bool,
 }
 
 #[derive(Args)]
@@ -222,9 +217,8 @@ async fn execute(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Run(args) => run(args).await,
         Command::Chat(args) => chat(args).await,
-        Command::Tui(args) => tui(args).await,
         Command::Plugins { action } => match action {
-            PluginsAction::List(config) => plugins_list(&config.config),
+            PluginsAction::List(config) => plugins_list(&config.config).await,
             PluginsAction::Check(config) => plugins_check(&config.config).await,
         },
         Command::Ensembles { action } => match action {
@@ -247,6 +241,14 @@ async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
     println!("{}", outcome.response.content);
+    if let Some(audio_path) = outcome
+        .response
+        .metadata
+        .get("audio_path")
+        .and_then(serde_json::Value::as_str)
+    {
+        eprintln!("audio: {audio_path}");
+    }
     if args.trace {
         print_traces(&thread, 0);
     }
@@ -254,31 +256,6 @@ async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn chat(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if interactive && !args.plain {
-        return launch_tui(args).await;
-    }
-    plain_chat(args).await
-}
-
-async fn tui(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
-    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
-        return Err("`lightai tui` requires an interactive terminal; use `lightai chat --plain` or `lightai run`".into());
-    }
-    launch_tui(args).await
-}
-
-async fn launch_tui(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let options = lightai_tui::TuiOptions {
-        config: args.config.config,
-        overrides: overrides(args.ensemble, args.mode, args.merge, args.plugins),
-        show_trace: args.trace,
-    };
-    lightai_tui::run(options).await?;
-    Ok(())
-}
-
-async fn plain_chat(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
     let ai = LightAi::from_config(&args.config.config)?;
     let mut thread = ai.create_thread();
     let overrides = overrides(args.ensemble, args.mode, args.merge, args.plugins);
@@ -303,17 +280,37 @@ async fn plain_chat(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let start = thread.traces.len();
-        let (outcome, next) = ai
-            .chat(prompt.to_owned(), Some(thread), overrides.clone())
-            .await?;
-        thread = next;
-        println!("\nlightai> {}\n", outcome.response.content);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        match ai
+            .chat_with_events_in_thread(
+                &mut thread,
+                prompt.to_owned(),
+                overrides.clone(),
+                None,
+                cancel,
+            )
+            .await
+        {
+            Ok(outcome) => {
+                println!("\nlightai> {}\n", outcome.response.content);
+                if let Some(audio_path) = outcome
+                    .response
+                    .metadata
+                    .get("audio_path")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    eprintln!("audio: {audio_path}");
+                }
+            }
+            Err(error) => {
+                eprintln!("\nerror: {error}\n");
+            }
+        }
         if args.trace {
             for event in &thread.traces[start..] {
                 println!(
-                    "  [{}] {:<8} | {:<18} | {:<5} | {:.1}ms",
+                    "  [{}] {:<18} | {:<5} | {:.1}ms",
                     event.step,
-                    event.stage.as_str(),
                     event.module_id,
                     format!("{:?}", event.action).to_lowercase(),
                     event.latency_ms
@@ -324,36 +321,36 @@ async fn plain_chat(args: ChatArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn plugins_list(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
+async fn plugins_list(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let ai = LightAi::from_config(config)?;
-    for stage in Stage::ALL {
-        println!("\n[{}]", stage.as_str().to_ascii_uppercase());
-        let plugins: Vec<_> = ai
-            .plugins()
-            .into_iter()
-            .filter(|manifest| manifest.plugin.stages.contains(&stage))
-            .collect();
-        if plugins.is_empty() {
-            println!("  (none)");
-            continue;
-        }
-        for manifest in plugins {
-            println!(
-                "  - {:<20} {:<28} | {:<8} | caps={}",
-                manifest.plugin.id,
-                manifest.plugin.name,
-                if manifest.plugin.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                if manifest.plugin.capabilities.is_empty() {
-                    "-".to_owned()
-                } else {
-                    manifest.plugin.capabilities.join(",")
-                }
-            );
-        }
+    let health = ai.health().await;
+    let names = ai.plugin_display_names();
+    let manifests = ai.plugins();
+    if manifests.is_empty() {
+        println!("(no plugins)");
+        return Ok(());
+    }
+    for manifest in manifests {
+        let id = &manifest.plugin.id;
+        let status = health
+            .get(id)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "unknown".into());
+        let name = names
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| manifest.plugin.name.clone());
+        println!(
+            "  - {:<20} {:<28} | {:<8} | caps={}",
+            id,
+            name,
+            status,
+            if manifest.plugin.capabilities.is_empty() {
+                "-".to_owned()
+            } else {
+                manifest.plugin.capabilities.join(",")
+            }
+        );
     }
     Ok(())
 }
@@ -361,15 +358,18 @@ fn plugins_list(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
 async fn plugins_check(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let ai = LightAi::from_config(config)?;
     let health = ai.health().await;
+    let names = ai.plugin_display_names();
     for manifest in ai.plugins() {
+        let id = &manifest.plugin.id;
         let status = health
-            .get(&manifest.plugin.id)
+            .get(id)
             .map(ToString::to_string)
             .unwrap_or_else(|| "unknown".into());
-        println!(
-            "{:<20} {:<10} {}",
-            manifest.plugin.id, status, manifest.plugin.name
-        );
+        let name = names
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| manifest.plugin.name.clone());
+        println!("{:<20} {:<10} {}", id, status, name);
     }
     Ok(())
 }
@@ -383,9 +383,8 @@ fn ensembles_list(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
     for ensemble in ai.ensembles() {
         let members = ensemble.enabled_member_ids().join(", ");
         println!(
-            "{:<20} stage={:<8} mode={:<10?} merge={:<12?} members=[{}]",
+            "{:<20} mode={:<10?} merge={:<12?} members=[{}]",
             ensemble.ensemble.id,
-            ensemble.ensemble.stage.as_str(),
             ensemble.ensemble.mode,
             ensemble.effective_merge(),
             members
@@ -410,13 +409,18 @@ async fn doctor(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("ensembles: {}", ai.ensembles().len());
 
     let health = ai.health().await;
+    let names = ai.plugin_display_names();
     for manifest in ai.plugins() {
         let id = &manifest.plugin.id;
         let status = health
             .get(id)
             .map(ToString::to_string)
             .unwrap_or_else(|| "unknown".into());
-        println!("  {:<20} {:<10} {}", id, status, manifest.plugin.name);
+        let name = names
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| manifest.plugin.name.clone());
+        println!("  {:<20} {:<10} {}", id, status, name);
         if let Some(effort) = &manifest.backend.reasoning_effort {
             println!("    reasoning_effort: {effort}");
         }
@@ -443,6 +447,17 @@ async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn gui(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return Err(
+            "no graphical display found (DISPLAY/WAYLAND_DISPLAY unset). \
+             Use `lightai run` or `lightai chat` in headless environments."
+                .into(),
+        );
+    }
+    if !config.exists() {
+        return Err(format!("configuration file not found: {}", config.display()).into());
+    }
     let binary = std::env::var_os("LIGHTAI_GUI_BIN")
         .map(PathBuf::from)
         .or_else(|| {
@@ -476,9 +491,8 @@ fn print_traces(thread: &Thread, start: usize) {
     println!("\n--- Thread Trace ---");
     for event in &thread.traces[start..] {
         let mut line = format!(
-            "[{}] {:<8} | {:<20} | {:<5} | {:.1}ms",
+            "[{}] {:<20} | {:<5} | {:.1}ms",
             event.step,
-            event.stage.as_str(),
             event.module_id,
             format!("{:?}", event.action).to_lowercase(),
             event.latency_ms

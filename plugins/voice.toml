@@ -1,27 +1,31 @@
-# Voice/formatter plugin used as the synthesizer for coding-crew.
+# Voice plugin backed by Paradee 1.3 (https://github.com/sahilmahendrakar/paradee).
+# Disabled by default so offline demos do not fail when `paradee` is not yet
+# installed. Install with:
+#   pip install git+https://github.com/sahilmahendrakar/paradee soundfile
+# Graph nodes and explicit CLI selections can run it regardless; set
+# `enabled = true` so health checks probe it by default.
 [plugin]
 id = "voice"
-name = "Voice"
-version = "0.1.0"
-description = "Synthesizes a single answer from ensemble candidates"
-vendor = "local"
-capabilities = ["formatting", "synthesis"]
-stages = ["move"]
-streaming = true
+name = "Paradee Voice"
+version = "1.3.0"
+description = "Local 8M-parameter TTS voice powered by Paradee 1.3"
+vendor = "paradee"
+capabilities = ["voice", "tts", "audio"]
+streaming = false
 tools = false
 priority = 10
+enabled = false
 
 [backend]
-kind = "openai_compat"
-base_url = "http://localhost:8083"
-model = "voice"
-context_window = 32768
-timeout_seconds = 300
+kind = "paradee_sidecar"
+# Uses the project interpreter configured in lightai.toml or LIGHTAI_PYTHON.
+paradee_voice = "af_heart"
+paradee_speed = 1.0
+timeout_seconds = 120
 
 [defaults]
-temperature = 0.4
+temperature = 0.0
 max_tokens = 2048
-system_prompt = """
-You are the voice of a multi-model ensemble. Merge the candidate responses into
-one clear answer. Keep useful details and remove contradictions.
-"""
+
+[ui]
+order = ["paradee_voice", "paradee_speed", "paradee_output_dir", "project", "timeout_seconds"]

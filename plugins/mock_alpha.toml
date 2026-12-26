@@ -6,7 +6,6 @@ version = "0.1.0"
 description = "Deterministic offline processor for demos and tests"
 vendor = "lightai"
 capabilities = ["general", "offline"]
-stages = ["process"]
 streaming = false
 priority = 20
 

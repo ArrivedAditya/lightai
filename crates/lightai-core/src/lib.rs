@@ -1,5 +1,4 @@
-//! Core types for the LightAI nervous system: the shared [`Thread`], body
-//! [`Stage`]s, messages, and execution traces.
+//! Core types for LightAI: the shared [`Thread`], messages, and execution traces.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -36,37 +35,6 @@ fn unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-/// Body stage a plugin or ensemble belongs to.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Stage {
-    Sense,
-    Reflex,
-    Process,
-    Move,
-}
-
-impl Stage {
-    pub const ALL: [Stage; 4] = [Stage::Sense, Stage::Reflex, Stage::Process, Stage::Move];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Stage::Sense => "sense",
-            Stage::Reflex => "reflex",
-            Stage::Process => "process",
-            Stage::Move => "move",
-        }
-    }
-}
-
-impl fmt::Display for Stage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Role of a message carried on a Thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -92,16 +60,6 @@ impl fmt::Display for Role {
     }
 }
 
-/// Legacy processing modes. New code should prefer [`CombineMode`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ProcessMode {
-    #[default]
-    Single,
-    Parallel,
-    Sequential,
-}
-
 /// How an ensemble combines its members.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -112,16 +70,6 @@ pub enum CombineMode {
     Sequential,
     Race,
     Compare,
-}
-
-impl From<ProcessMode> for CombineMode {
-    fn from(value: ProcessMode) -> Self {
-        match value {
-            ProcessMode::Single => CombineMode::Single,
-            ProcessMode::Parallel => CombineMode::Parallel,
-            ProcessMode::Sequential => CombineMode::Sequential,
-        }
-    }
 }
 
 /// How member outputs are converted into one answer.
@@ -153,7 +101,6 @@ pub struct Message {
     pub role: Role,
     pub content: String,
     pub module_id: Option<String>,
-    pub stage: Option<Stage>,
     /// Creation time as Unix seconds.
     pub created_at: u64,
 }
@@ -165,17 +112,15 @@ impl Message {
             role,
             content: content.into(),
             module_id: None,
-            stage: None,
             created_at: unix_seconds(),
         }
     }
 }
 
-/// Observability event recorded as impulses flow through the body.
+/// Observability event recorded as plugins run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceEvent {
     pub step: usize,
-    pub stage: Stage,
     pub module_id: String,
     pub action: TraceAction,
     pub latency_ms: f64,
@@ -187,21 +132,14 @@ pub struct TraceEvent {
 /// Per-turn transient state. Conversation messages live on the Thread.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThreadState {
-    pub selected_processors: Vec<String>,
-    pub process_mode: Option<ProcessMode>,
-    pub reflex_triggered: Option<String>,
-    pub perceptions: BTreeMap<String, String>,
-    pub thoughts: BTreeMap<String, String>,
+    /// Outputs produced by plugins during the current turn, keyed by plugin ID.
+    pub outputs: BTreeMap<String, String>,
 }
 
 impl ThreadState {
     /// Clear only per-turn state, preserving the conversation.
     pub fn reset_turn(&mut self) {
-        self.selected_processors.clear();
-        self.process_mode = None;
-        self.reflex_triggered = None;
-        self.perceptions.clear();
-        self.thoughts.clear();
+        self.outputs.clear();
     }
 }
 
@@ -237,11 +175,9 @@ impl Thread {
         role: Role,
         content: impl Into<String>,
         module_id: Option<String>,
-        stage: Option<Stage>,
     ) -> &Message {
         let mut message = Message::new(role, content);
         message.module_id = module_id;
-        message.stage = stage;
         self.messages.push(message);
         self.messages.last().expect("message was just pushed")
     }
@@ -249,7 +185,6 @@ impl Thread {
     #[allow(clippy::too_many_arguments)]
     pub fn add_trace(
         &mut self,
-        stage: Stage,
         module_id: impl Into<String>,
         action: TraceAction,
         latency_ms: f64,
@@ -259,7 +194,6 @@ impl Thread {
     ) -> &TraceEvent {
         let event = TraceEvent {
             step: self.traces.len() + 1,
-            stage,
             module_id: module_id.into(),
             action,
             latency_ms,
@@ -314,7 +248,6 @@ impl Thread {
                 let mut details = trace.details.clone();
                 details.insert("branch_id".into(), Value::String(branch.id.clone()));
                 self.add_trace(
-                    trace.stage,
                     trace.module_id.clone(),
                     trace.action,
                     trace.latency_ms,
@@ -342,9 +275,9 @@ mod tests {
     #[test]
     fn latest_user_message_is_last_user_turn() {
         let mut thread = Thread::new();
-        thread.add_message(Role::User, "first", None, None);
-        thread.add_message(Role::Assistant, "reply", None, None);
-        thread.add_message(Role::User, "second", None, None);
+        thread.add_message(Role::User, "first", None);
+        thread.add_message(Role::Assistant, "reply", None);
+        thread.add_message(Role::User, "second", None);
         assert_eq!(thread.latest_user_message(), "second");
     }
 
@@ -352,15 +285,7 @@ mod tests {
     fn traces_are_numbered_and_branch_is_preserved() {
         let mut parent = Thread::new();
         let mut branch = parent.fork();
-        branch.add_trace(
-            Stage::Process,
-            "mock",
-            TraceAction::Run,
-            1.0,
-            2,
-            3,
-            Map::new(),
-        );
+        branch.add_trace("mock", TraceAction::Run, 1.0, 2, 3, Map::new());
         parent.merge(&[branch.clone()]);
         assert_eq!(parent.traces.len(), 1);
         assert_eq!(parent.traces[0].step, 1);
@@ -370,19 +295,17 @@ mod tests {
     #[test]
     fn reset_turn_preserves_messages() {
         let mut thread = Thread::new();
-        thread.add_message(Role::User, "hello", None, None);
-        thread.state.thoughts.insert("a".into(), "b".into());
-        thread.state.selected_processors.push("a".into());
+        thread.add_message(Role::User, "hello", None);
+        thread.state.outputs.insert("a".into(), "b".into());
         thread.state.reset_turn();
         assert_eq!(thread.messages.len(), 1);
-        assert!(thread.state.thoughts.is_empty());
-        assert!(thread.state.selected_processors.is_empty());
+        assert!(thread.state.outputs.is_empty());
     }
 
     #[test]
     fn prompt_includes_system_message() {
         let mut thread = Thread::new();
-        thread.add_message(Role::User, "hi", None, None);
+        thread.add_message(Role::User, "hi", None);
         let prompt = thread.to_prompt_messages(Some("be nice"));
         assert_eq!(prompt.len(), 2);
         assert_eq!(prompt[0].role, Role::System);

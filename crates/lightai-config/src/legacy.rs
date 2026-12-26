@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use lightai_core::{MergeStrategy, ProcessMode, Stage};
+use lightai_core::{CombineMode, MergeStrategy};
 use serde::{Deserialize, Serialize};
 
 use crate::ensemble::{EnsembleFile, EnsembleMember, EnsembleMeta, GenerationOverrides};
@@ -43,12 +43,12 @@ pub enum LegacyAdapter {
     Mock,
 }
 
-/// One module entry from a legacy `lightai.*.yaml` file.
+/// One module entry from a legacy `lightai.*.yaml` file. Legacy `stage`
+/// values are ignored: every enabled module becomes an independent plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LegacyModule {
     pub id: String,
     pub name: String,
-    pub stage: Stage,
     #[serde(default = "default_adapter")]
     pub adapter: LegacyAdapter,
     #[serde(default = "default_model")]
@@ -87,7 +87,7 @@ pub struct LegacyConfig {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
-    pub default_process_mode: Option<ProcessMode>,
+    pub default_process_mode: Option<CombineMode>,
     #[serde(default)]
     pub default_processor_id: Option<String>,
     #[serde(default)]
@@ -98,9 +98,9 @@ pub struct LegacyConfig {
 #[derive(Debug, Clone)]
 pub struct LegacyProject {
     pub name: String,
-    pub default_process_mode: ProcessMode,
-    pub default_processor_id: Option<String>,
-    pub default_process_ensemble: Option<String>,
+    pub default_mode: CombineMode,
+    pub default_plugin: Option<String>,
+    pub default_ensemble: Option<String>,
     pub plugins: Vec<PluginManifest>,
     pub ensembles: Vec<EnsembleFile>,
 }
@@ -144,6 +144,9 @@ impl LegacyModule {
             reasoning_effort: None,
             thinking: None,
             reasoning_budget: None,
+            paradee_voice: None,
+            paradee_speed: None,
+            paradee_output_dir: None,
             extra: BTreeMap::new(),
         };
 
@@ -155,7 +158,6 @@ impl LegacyModule {
                 description: String::new(),
                 vendor: "legacy".to_owned(),
                 capabilities: self.capabilities.clone(),
-                stages: vec![self.stage],
                 streaming: self.adapter == LegacyAdapter::OpenaiCompat,
                 tools: false,
                 priority: self.priority,
@@ -179,14 +181,14 @@ impl LegacyModule {
 impl LegacyConfig {
     pub fn into_project(self) -> LegacyProject {
         let mode = self.default_process_mode.unwrap_or_default();
-        let mut process_modules: Vec<&LegacyModule> = self
+        let mut active_modules: Vec<&LegacyModule> = self
             .modules
             .iter()
-            .filter(|module| module.stage == Stage::Process && module.enabled)
+            .filter(|module| module.enabled)
             .collect();
-        process_modules.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+        active_modules.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
 
-        let mut member_ids: Vec<String> = process_modules
+        let mut member_ids: Vec<String> = active_modules
             .iter()
             .map(|module| module.id.clone())
             .collect();
@@ -199,8 +201,9 @@ impl LegacyConfig {
         }
 
         let merge = match mode {
-            ProcessMode::Parallel => MergeStrategy::Concat,
-            ProcessMode::Single | ProcessMode::Sequential => MergeStrategy::None,
+            CombineMode::Parallel => MergeStrategy::Concat,
+            CombineMode::Single | CombineMode::Sequential => MergeStrategy::None,
+            _ => MergeStrategy::Concat,
         };
 
         let ensembles = if member_ids.is_empty() {
@@ -209,9 +212,8 @@ impl LegacyConfig {
             vec![EnsembleFile {
                 ensemble: EnsembleMeta {
                     id: "default".to_owned(),
-                    name: "Default Process".to_owned(),
-                    stage: Stage::Process,
-                    mode: mode.into(),
+                    name: "Default".to_owned(),
+                    mode,
                     merge,
                     synthesizer: None,
                     judge: None,
@@ -234,9 +236,9 @@ impl LegacyConfig {
 
         LegacyProject {
             name: self.name.unwrap_or_else(|| "lightai".to_owned()),
-            default_process_mode: mode,
-            default_processor_id: self.default_processor_id,
-            default_process_ensemble: if ensembles.is_empty() {
+            default_mode: mode,
+            default_plugin: self.default_processor_id,
+            default_ensemble: if ensembles.is_empty() {
                 None
             } else {
                 Some("default".to_owned())
@@ -259,11 +261,11 @@ mod tests {
         let project = config.into_project();
         assert_eq!(project.name, "lightai-body");
         assert_eq!(project.plugins.len(), 5);
-        assert_eq!(project.default_process_mode, ProcessMode::Single);
+        assert_eq!(project.default_mode, CombineMode::Single);
         let ensemble = &project.ensembles[0];
         assert_eq!(ensemble.ensemble.mode, CombineMode::Single);
         assert_eq!(ensemble.members[0].plugin_id, "general");
-        assert_eq!(project.default_processor_id.as_deref(), Some("general"));
+        assert_eq!(project.default_plugin.as_deref(), Some("general"));
         let coder = project
             .plugins
             .iter()

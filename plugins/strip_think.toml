@@ -6,7 +6,6 @@ version = "0.1.0"
 description = "Removes <think>...</think> blocks from the final response"
 vendor = "lightai"
 capabilities = ["formatting"]
-stages = ["move"]
 streaming = false
 tools = false
 priority = 100

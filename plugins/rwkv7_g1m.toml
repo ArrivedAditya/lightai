@@ -12,7 +12,6 @@ version = "0.1.0"
 description = "Long-context recurrent processor (low reasoning mode)"
 vendor = "local"
 capabilities = ["reasoning", "long_context", "general"]
-stages = ["process"]
 streaming = true
 tools = false
 priority = 10

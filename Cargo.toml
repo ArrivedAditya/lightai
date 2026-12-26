@@ -6,7 +6,6 @@ members = [
     "crates/lightai-plugin",
     "crates/lightai-engine",
     "crates/lightai-runtime",
-    "crates/lightai-tui",
     "crates/lightai-cli",
     "crates/lightai-daemon",
     "crates/lightai-gui",
@@ -24,18 +23,15 @@ lightai-config = { path = "crates/lightai-config" }
 lightai-plugin = { path = "crates/lightai-plugin" }
 lightai-engine = { path = "crates/lightai-engine" }
 lightai-runtime = { path = "crates/lightai-runtime" }
-lightai-tui = { path = "crates/lightai-tui" }
 lightai-daemon = { path = "crates/lightai-daemon" }
 
 async-stream = "0.3"
 async-trait = "0.1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
-crossterm = { version = "0.28", default-features = false, features = ["events", "event-stream", "bracketed-paste"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { version = "=0.3.0", default-features = false }
-ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 schemars = "0.8"

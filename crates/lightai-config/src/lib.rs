@@ -2,6 +2,7 @@
 //! presets, and the frozen Python YAML format.
 
 pub mod ensemble;
+pub mod graph;
 pub mod legacy;
 pub mod manifest;
 
@@ -12,12 +13,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use lightai_core::{CombineMode, MergeStrategy, ProcessMode, Stage};
+use lightai_core::{CombineMode, MergeStrategy};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use ensemble::{EnsembleFile, EnsembleMember, EnsembleMeta, GenerationOverrides};
+pub use graph::{GraphEdge, GraphFile, GraphMeta, GraphNode};
 pub use legacy::{LegacyAdapter, LegacyConfig, LegacyModule, LegacyProject};
 pub use manifest::{
     AdapterKind, BackendConfig, GenerationDefaults, PluginManifest, PluginMeta, UiHints,
@@ -97,16 +99,18 @@ impl Default for SidecarSettings {
 pub struct ProjectFile {
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
-    pub default_process_ensemble: Option<String>,
-    #[serde(default)]
-    pub default_process_mode: ProcessMode,
-    #[serde(default)]
-    pub default_processor_id: Option<String>,
+    #[serde(default, alias = "default_process_ensemble")]
+    pub default_ensemble: Option<String>,
+    #[serde(default, alias = "default_process_mode")]
+    pub default_mode: CombineMode,
+    #[serde(default, alias = "default_processor_id")]
+    pub default_plugin: Option<String>,
     #[serde(default = "default_plugin_dirs")]
     pub plugin_dirs: Vec<PathBuf>,
     #[serde(default = "default_ensemble_dirs")]
     pub ensemble_dirs: Vec<PathBuf>,
+    #[serde(default = "default_graph_dirs")]
+    pub graph_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub sidecar: SidecarSettings,
 }
@@ -119,15 +123,20 @@ fn default_ensemble_dirs() -> Vec<PathBuf> {
     vec![PathBuf::from("ensembles")]
 }
 
+fn default_graph_dirs() -> Vec<PathBuf> {
+    vec![PathBuf::from("graphs")]
+}
+
 impl Default for ProjectFile {
     fn default() -> Self {
         Self {
             name: None,
-            default_process_ensemble: None,
-            default_process_mode: ProcessMode::default(),
-            default_processor_id: None,
+            default_ensemble: None,
+            default_mode: CombineMode::default(),
+            default_plugin: None,
             plugin_dirs: default_plugin_dirs(),
             ensemble_dirs: default_ensemble_dirs(),
+            graph_dirs: default_graph_dirs(),
             sidecar: SidecarSettings::default(),
         }
     }
@@ -137,11 +146,13 @@ impl Default for ProjectFile {
 #[derive(Debug, Clone)]
 pub struct ProjectConfig {
     pub name: String,
-    pub default_process_ensemble: Option<String>,
-    pub default_process_mode: ProcessMode,
-    pub default_processor_id: Option<String>,
+    pub default_ensemble: Option<String>,
+    pub default_mode: CombineMode,
+    pub default_plugin: Option<String>,
     pub plugins: Vec<PluginManifest>,
     pub ensembles: Vec<EnsembleFile>,
+    pub graphs: Vec<GraphFile>,
+    pub graph_dirs: Vec<PathBuf>,
     pub sidecar: SidecarSettings,
     pub base_dir: PathBuf,
     pub legacy: bool,
@@ -160,13 +171,13 @@ impl ProjectConfig {
             .find(|ensemble| ensemble.ensemble.id == id)
     }
 
-    pub fn default_process_ensemble(&self) -> Option<&EnsembleFile> {
-        if let Some(id) = &self.default_process_ensemble {
+    pub fn default_ensemble(&self) -> Option<&EnsembleFile> {
+        if let Some(id) = &self.default_ensemble {
             return self.ensemble(id);
         }
         self.ensembles
             .iter()
-            .find(|ensemble| ensemble.ensemble.stage == Stage::Process)
+            .find(|ensemble| ensemble.ensemble.enabled)
     }
 
     /// Validate plugin manifests and ensemble references.
@@ -194,15 +205,67 @@ impl ProjectConfig {
             }
         }
 
-        if let Some(default_id) = &self.default_process_ensemble {
-            let ensemble = self.ensemble(default_id).ok_or_else(|| {
-                ConfigError::Validation(format!(
-                    "default_process_ensemble '{default_id}' does not exist"
-                ))
-            })?;
-            if ensemble.ensemble.stage != Stage::Process {
+        let mut graph_ids = BTreeSet::new();
+        for graph in &self.graphs {
+            graph
+                .validate()
+                .map_err(|error| ConfigError::Validation(format!("invalid graph: {error}")))?;
+            if !graph_ids.insert(graph.graph.id.clone()) {
                 return Err(ConfigError::Validation(format!(
-                    "default_process_ensemble '{default_id}' must target the process stage"
+                    "duplicate graph id '{}'",
+                    graph.graph.id
+                )));
+            }
+            for plugin_id in graph.plugin_nodes() {
+                if !plugin_ids.contains(plugin_id) {
+                    return Err(ConfigError::Validation(format!(
+                        "graph '{}' references unknown plugin '{}'",
+                        graph.graph.id, plugin_id
+                    )));
+                }
+            }
+            for node in &graph.nodes {
+                if let GraphNode::Combine {
+                    strategy,
+                    synthesizer,
+                    judge,
+                    ..
+                } = node
+                {
+                    let (role, helper) = match strategy {
+                        MergeStrategy::Synthesize => ("synthesizer", synthesizer.as_deref()),
+                        MergeStrategy::BestOf => ("judge", judge.as_deref()),
+                        _ => continue,
+                    };
+                    let helper = helper.filter(|id| !id.trim().is_empty()).ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "graph '{}' node '{}' uses {} but has no {}",
+                            graph.graph.id,
+                            node.id(),
+                            match strategy {
+                                MergeStrategy::Synthesize => "synthesize",
+                                _ => "best_of",
+                            },
+                            role
+                        ))
+                    })?;
+                    if !plugin_ids.contains(helper) {
+                        return Err(ConfigError::Validation(format!(
+                            "graph '{}' node '{}' references unknown {} plugin '{}'",
+                            graph.graph.id,
+                            node.id(),
+                            role,
+                            helper
+                        )));
+                    }
+                }
+            }
+        }
+
+        if let Some(default_id) = &self.default_ensemble {
+            if self.ensemble(default_id).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "default_ensemble '{default_id}' does not exist"
                 )));
             }
         }
@@ -221,12 +284,6 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), ConfigError> {
             "plugin '{id}' has an empty name"
         )));
     }
-    if manifest.plugin.stages.is_empty() {
-        return Err(ConfigError::Validation(format!(
-            "plugin '{id}' must declare at least one stage"
-        )));
-    }
-
     match manifest.backend.kind {
         AdapterKind::OpenAiCompat => {
             let base_url = manifest.backend.base_url.as_deref().unwrap_or("");
@@ -253,7 +310,10 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), ConfigError> {
                 )));
             }
         }
-        AdapterKind::PythonSidecar | AdapterKind::CactusSidecar | AdapterKind::RwkvSidecar => {
+        AdapterKind::PythonSidecar
+        | AdapterKind::CactusSidecar
+        | AdapterKind::RwkvSidecar
+        | AdapterKind::ParadeeSidecar => {
             let has_module = manifest
                 .backend
                 .module
@@ -266,7 +326,7 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), ConfigError> {
                 .is_some_and(|command| !command.is_empty());
             let has_default_module = matches!(
                 manifest.backend.kind,
-                AdapterKind::CactusSidecar | AdapterKind::RwkvSidecar
+                AdapterKind::CactusSidecar | AdapterKind::RwkvSidecar | AdapterKind::ParadeeSidecar
             );
             if !has_module && !has_command && !has_default_module {
                 return Err(ConfigError::Validation(format!(
@@ -293,6 +353,14 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), ConfigError> {
             return Err(ConfigError::Validation(format!(
                 "plugin '{id}' has invalid reasoning_effort '{effort}'; expected one of {}",
                 allowed.join(", ")
+            )));
+        }
+    }
+
+    if let Some(speed) = manifest.backend.paradee_speed {
+        if !(speed.is_finite() && speed > 0.0) {
+            return Err(ConfigError::Validation(format!(
+                "plugin '{id}' has invalid paradee_speed '{speed}'; expected a positive finite number"
             )));
         }
     }
@@ -425,15 +493,31 @@ fn load_legacy(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
     let converted = legacy.into_project();
     Ok(ProjectConfig {
         name: converted.name,
-        default_process_ensemble: converted.default_process_ensemble,
-        default_process_mode: converted.default_process_mode,
-        default_processor_id: converted.default_processor_id,
+        default_ensemble: converted.default_ensemble,
+        default_mode: converted.default_mode,
+        default_plugin: converted.default_plugin,
         plugins: converted.plugins,
         ensembles: converted.ensembles,
+        graphs: Vec::new(),
+        graph_dirs: vec![parent_dir(path).join("graphs")],
         sidecar: SidecarSettings::default(),
         base_dir: parent_dir(path),
         legacy: true,
     })
+}
+
+fn resolve_path_with_tilde(base_dir: &Path, path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("~/") {
+        if let Some(home) = env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        resolve(base_dir, path)
+    }
 }
 
 fn load_toml(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
@@ -451,11 +535,13 @@ fn load_toml(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
         let name = manifest.plugin.name.clone();
         return Ok(ProjectConfig {
             name,
-            default_process_ensemble: None,
-            default_process_mode: ProcessMode::default(),
-            default_processor_id: None,
+            default_ensemble: None,
+            default_mode: CombineMode::default(),
+            default_plugin: None,
             plugins: vec![manifest],
             ensembles: Vec::new(),
+            graphs: Vec::new(),
+            graph_dirs: vec![parent_dir(path).join("graphs")],
             sidecar: SidecarSettings::default(),
             base_dir: parent_dir(path),
             legacy: false,
@@ -471,11 +557,13 @@ fn load_toml(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
         let plugins = load_dir_if_present::<PluginManifest>(&base_dir.join("plugins"))?;
         return Ok(ProjectConfig {
             name: ensemble.ensemble.name.clone(),
-            default_process_ensemble: Some(ensemble.ensemble.id.clone()),
-            default_process_mode: ProcessMode::default(),
-            default_processor_id: None,
+            default_ensemble: Some(ensemble.ensemble.id.clone()),
+            default_mode: CombineMode::default(),
+            default_plugin: None,
             plugins,
             ensembles: vec![ensemble],
+            graphs: Vec::new(),
+            graph_dirs: vec![base_dir.join("graphs")],
             sidecar: SidecarSettings::default(),
             base_dir,
             legacy: false,
@@ -487,27 +575,50 @@ fn load_toml(path: &Path, text: &str) -> Result<ProjectConfig, ConfigError> {
         source,
     })?;
     let base_dir = parent_dir(path);
+    let mut sidecar = file.sidecar;
+    if let Some(python) = sidecar.python.take() {
+        sidecar.python = Some(resolve_path_with_tilde(&base_dir, &python));
+    }
+    if let Some(project) = sidecar.project.take() {
+        sidecar.project = Some(resolve_path_with_tilde(&base_dir, &project));
+    }
     let mut plugins = Vec::new();
     let mut ensembles = Vec::new();
+    let mut graphs = Vec::new();
     for dir in &file.plugin_dirs {
         plugins.extend(load_dir_if_present::<PluginManifest>(&resolve(
             &base_dir, dir,
         ))?);
+    }
+    for manifest in &mut plugins {
+        if let Some(project) = manifest.backend.project.take() {
+            manifest.backend.project = Some(resolve_path_with_tilde(&base_dir, &project));
+        }
     }
     for dir in &file.ensemble_dirs {
         ensembles.extend(load_dir_if_present::<EnsembleFile>(&resolve(
             &base_dir, dir,
         ))?);
     }
+    let graph_dirs: Vec<PathBuf> = file
+        .graph_dirs
+        .iter()
+        .map(|dir| resolve(&base_dir, dir))
+        .collect();
+    for dir in &graph_dirs {
+        graphs.extend(load_graphs_in_dir(dir)?);
+    }
 
     Ok(ProjectConfig {
         name: file.name.unwrap_or_else(|| "lightai".to_owned()),
-        default_process_ensemble: file.default_process_ensemble,
-        default_process_mode: file.default_process_mode,
-        default_processor_id: file.default_processor_id,
+        default_ensemble: file.default_ensemble,
+        default_mode: file.default_mode,
+        default_plugin: file.default_plugin,
         plugins,
         ensembles,
-        sidecar: file.sidecar,
+        graphs,
+        graph_dirs,
+        sidecar,
         base_dir,
         legacy: false,
     })
@@ -581,6 +692,43 @@ where
         values.push(value);
     }
     Ok(values)
+}
+
+fn load_graphs_in_dir(dir: &Path) -> Result<Vec<GraphFile>, ConfigError> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|source| ConfigError::Read {
+            path: dir.to_path_buf(),
+            source,
+        })?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        })
+        .collect();
+    entries.sort();
+
+    let mut graphs = Vec::with_capacity(entries.len());
+    for path in entries {
+        let text = read_file(&path)?;
+        let value: toml::Value =
+            toml::from_str(&text).map_err(|source| ConfigError::TomlParse {
+                path: path.clone(),
+                source,
+            })?;
+        let value = expand_toml(value);
+        let mut graph: GraphFile = value.try_into().map_err(|source| ConfigError::Decode {
+            path: path.clone(),
+            source,
+        })?;
+        graph.source_path = Some(path);
+        graphs.push(graph);
+    }
+    Ok(graphs)
 }
 
 fn merge_plugins(target: &mut Vec<PluginManifest>, incoming: Vec<PluginManifest>) {
@@ -718,11 +866,12 @@ pub fn migrate_legacy(
 
     let project_file = ProjectFile {
         name: Some(project.name.clone()),
-        default_process_ensemble: project.default_process_ensemble.clone(),
-        default_process_mode: project.default_process_mode,
-        default_processor_id: project.default_processor_id.clone(),
+        default_ensemble: project.default_ensemble.clone(),
+        default_mode: project.default_mode,
+        default_plugin: project.default_plugin.clone(),
         plugin_dirs: default_plugin_dirs(),
         ensemble_dirs: default_ensemble_dirs(),
+        graph_dirs: default_graph_dirs(),
         sidecar: project.sidecar.clone(),
     };
     let config_path = output_dir.join("lightai.toml");
@@ -768,7 +917,7 @@ mod tests {
         let project = load_project_local("../../legacy/python/lightai.example.yaml").unwrap();
         assert!(project.legacy);
         assert_eq!(project.plugins.len(), 5);
-        assert!(project.default_process_ensemble().is_some());
+        assert!(project.default_ensemble().is_some());
     }
 
     #[test]
@@ -776,15 +925,16 @@ mod tests {
         let manifest = PluginManifest::mock("a", "hello");
         let project = ProjectConfig {
             name: "test".into(),
-            default_process_ensemble: Some("bad".into()),
-            default_process_mode: ProcessMode::Single,
-            default_processor_id: None,
+            default_ensemble: Some("bad".into()),
+            default_mode: CombineMode::Single,
+            default_plugin: None,
             plugins: vec![manifest],
+            graphs: Vec::new(),
+            graph_dirs: vec![PathBuf::from("graphs")],
             ensembles: vec![EnsembleFile {
                 ensemble: EnsembleMeta {
                     id: "bad".into(),
                     name: "Bad".into(),
-                    stage: Stage::Process,
                     mode: CombineMode::Parallel,
                     merge: MergeStrategy::Concat,
                     synthesizer: None,
@@ -813,6 +963,56 @@ mod tests {
         let project = load_project_local("../../plugins/rwkv7_g1m.toml").unwrap();
         assert_eq!(project.plugins.len(), 1);
         assert_eq!(project.plugins[0].plugin.id, "rwkv7_g1m");
+    }
+
+    #[test]
+    fn loads_graphs_from_configured_dirs_with_source_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "lightai-config-graphs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plugins_dir = root.join("plugins");
+        let graphs_dir = root.join("custom").join("graphs");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::create_dir_all(&graphs_dir).unwrap();
+        fs::write(
+            plugins_dir.join("mock.toml"),
+            r#"[plugin]
+id = "mock"
+name = "Mock"
+
+[backend]
+kind = "mock"
+mock_response = "hello"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("lightai.toml"),
+            r#"name = "graph-test"
+plugin_dirs = ["plugins"]
+graph_dirs = ["custom/graphs"]
+"#,
+        )
+        .unwrap();
+        let mut graph = GraphFile::new("flow", "Flow");
+        let node = graph.add_plugin("mock", [160.0, 100.0]);
+        graph.connect("input", &node, graph::PROMPT_PORT).unwrap();
+        graph.connect(&node, "result", graph::INPUT_PORT).unwrap();
+        graph.validate().unwrap();
+        let graph_path = graphs_dir.join("flow.toml");
+        fs::write(&graph_path, toml::to_string_pretty(&graph).unwrap()).unwrap();
+
+        let project = load_project_local(root.join("lightai.toml")).unwrap();
+        assert_eq!(project.graph_dirs, vec![graphs_dir]);
+        assert_eq!(project.graphs.len(), 1);
+        assert_eq!(project.graphs[0].graph.id, "flow");
+        assert_eq!(project.graphs[0].source_path, Some(graph_path));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

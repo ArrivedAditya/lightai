@@ -1,18 +1,13 @@
 [ensemble]
 id = "coding-crew"
 name = "Coding Crew"
-stage = "process"
 mode = "parallel"
-merge = "synthesize"
-synthesizer = "voice"
+merge = "concat"
 timeout_seconds = 300
-description = "Two code processors fan out, then Voice synthesizes one answer."
+description = "Code processors fan out in parallel; enable Paradee voice for TTS output."
 
 [[members]]
 plugin_id = "rwkv7_g1m"
-
-[[members]]
-plugin_id = "qwen_coder"
 
 [[members]]
 plugin_id = "mock_alpha"

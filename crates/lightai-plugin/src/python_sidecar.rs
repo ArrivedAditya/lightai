@@ -1,10 +1,11 @@
 //! Python sidecar adapter. Uses the user's own Python/`uv` environment; no
 //! interpreter is bundled with LightAI.
 
+use std::collections::VecDeque;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_stream::try_stream;
@@ -26,6 +27,7 @@ pub struct PythonSidecarPlugin {
     manifest: PluginManifest,
     settings: SidecarSettings,
     process: Arc<Mutex<Option<SidecarProcess>>>,
+    resolved_model: Arc<StdMutex<Option<String>>>,
 }
 
 impl PythonSidecarPlugin {
@@ -34,6 +36,15 @@ impl PythonSidecarPlugin {
             manifest,
             settings,
             process: Arc::new(Mutex::new(None)),
+            resolved_model: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    fn set_resolved_model(&self, model: Option<String>) {
+        if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
+            if let Ok(mut slot) = self.resolved_model.lock() {
+                *slot = Some(model);
+            }
         }
     }
 
@@ -59,6 +70,13 @@ impl ModelPlugin for PythonSidecarPlugin {
         &self.manifest
     }
 
+    fn resolved_model(&self) -> Option<String> {
+        self.resolved_model
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
     async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, PluginError> {
         let mut stream = self.generate_stream(request).await?;
         let mut content = String::new();
@@ -80,6 +98,7 @@ impl ModelPlugin for PythonSidecarPlugin {
             return Err(PluginError::Cancelled);
         }
         let process = self.process.clone();
+        let resolved_model = self.resolved_model.clone();
         let settings = self.settings.clone();
         let backend = self.manifest.backend.clone();
         let timeout = self.timeout();
@@ -202,6 +221,11 @@ impl ModelPlugin for PythonSidecarPlugin {
                     .get("metadata")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                if let Some(model) = metadata.get("model").and_then(Value::as_str) {
+                    if let Ok(mut slot) = resolved_model.lock() {
+                        *slot = Some(model.to_owned());
+                    }
+                }
                 if let Value::Object(map) = &mut metadata {
                     map.entry("backend").or_insert(json!("python_sidecar"));
                     map.insert("command".into(), json!(label));
@@ -237,7 +261,13 @@ impl ModelPlugin for PythonSidecarPlugin {
             tokio::time::timeout(Duration::from_secs(10), process.health()).await
         };
         match result {
-            Ok(Ok(healthy)) => healthy,
+            Ok(Ok(healthy)) => {
+                let model = guard
+                    .as_ref()
+                    .and_then(|process| process.resolved_model.clone());
+                self.set_resolved_model(model);
+                healthy
+            }
             Ok(Err(error)) => {
                 if let Some(mut process) = guard.take() {
                     process.terminate().await;
@@ -266,6 +296,9 @@ struct SidecarProcess {
     initialized: bool,
     label: String,
     config: Value,
+    resolved_model: Option<String>,
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SidecarProcess {
@@ -315,14 +348,22 @@ impl SidecarProcess {
             .stdout
             .take()
             .ok_or_else(|| PluginError::Sidecar("sidecar stdout was not captured".into()))?;
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_tail = Arc::new(StdMutex::new(VecDeque::with_capacity(12)));
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let tail = stderr_tail.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     tracing::debug!(target: "lightai::sidecar", "{line}");
+                    if let Ok(mut tail) = tail.lock() {
+                        if tail.len() == 12 {
+                            tail.pop_front();
+                        }
+                        tail.push_back(line);
+                    }
                 }
-            });
-        }
+            })
+        });
 
         Ok(Self {
             child,
@@ -332,6 +373,9 @@ impl SidecarProcess {
             initialized: false,
             label: command.label,
             config,
+            resolved_model: None,
+            stderr_tail,
+            stderr_task,
         })
     }
 
@@ -357,6 +401,11 @@ impl SidecarProcess {
             return Ok(HealthStatus::Unreachable {
                 reason: error.to_string(),
             });
+        }
+        if let Some(model) = response.pointer("/result/model").and_then(Value::as_str) {
+            if !model.trim().is_empty() {
+                self.resolved_model = Some(model.to_owned());
+            }
         }
         let status = response
             .pointer("/result/status")
@@ -442,8 +491,41 @@ impl SidecarProcess {
                 self.stdout.next_line().await?
             };
             let Some(line) = line else {
+                let mut status_note = match self.child.try_wait() {
+                    Ok(Some(status)) => format!(" (exit status: {status})"),
+                    Ok(None) => String::new(),
+                    Err(error) => format!(" (could not read exit status: {error})"),
+                };
+                if status_note.is_empty() {
+                    if let Ok(Ok(status)) =
+                        tokio::time::timeout(Duration::from_millis(200), self.child.wait()).await
+                    {
+                        status_note = format!(" (exit status: {status})");
+                    }
+                }
+                if let Some(task) = self.stderr_task.take() {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+                }
+                let stderr = self
+                    .stderr_tail
+                    .lock()
+                    .map(|tail| {
+                        tail.iter()
+                            .rev()
+                            .take(6)
+                            .rev()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .unwrap_or_default();
+                let diagnostic = if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!("; stderr: {stderr}")
+                };
                 return Err(PluginError::Sidecar(format!(
-                    "sidecar '{}' closed stdout",
+                    "sidecar '{}' closed stdout{status_note}{diagnostic}",
                     self.label
                 )));
             };
@@ -483,7 +565,7 @@ pub fn resolve_command(
     backend: &BackendConfig,
     settings: &SidecarSettings,
 ) -> Result<SidecarCommand, PluginError> {
-    let project = backend
+    let configured_project = backend
         .project
         .clone()
         .or_else(|| settings.project.clone())
@@ -497,10 +579,12 @@ pub fn resolve_command(
         .clone()
         .unwrap_or_else(|| "lightai_sidecar".to_owned());
     let extra_args = backend.args.clone();
-    let working_dir = backend
-        .cwd
-        .clone()
-        .or_else(|| project.as_ref().filter(|path| path.is_dir()).cloned());
+    let working_dir = backend.cwd.clone().or_else(|| {
+        configured_project
+            .as_ref()
+            .filter(|path| path.is_dir())
+            .cloned()
+    });
 
     if let Some(command) = &backend.command {
         if let Some((program, args)) = command.split_first() {
@@ -511,7 +595,7 @@ pub fn resolve_command(
                 program: program.clone(),
                 args: full_args,
                 cwd: working_dir,
-                project,
+                project: configured_project,
             });
         }
     }
@@ -522,6 +606,12 @@ pub fn resolve_command(
         .or_else(|| env::var_os("LIGHTAI_PYTHON").map(PathBuf::from))
         .map(|path| expand_tilde(&path));
     if let Some(python) = explicit_python {
+        if !python.is_file() {
+            return Err(PluginError::Sidecar(format!(
+                "configured Python interpreter '{}' does not exist",
+                python.display()
+            )));
+        }
         let mut args = vec!["-m".to_owned(), module];
         args.extend(extra_args);
         return Ok(SidecarCommand {
@@ -529,11 +619,17 @@ pub fn resolve_command(
             program: python.to_string_lossy().into_owned(),
             args,
             cwd: working_dir.clone(),
-            project,
+            project: configured_project,
         });
     }
 
-    if let Some(project) = &project {
+    if let Some(project) = &configured_project {
+        if !project.is_dir() {
+            return Err(PluginError::Sidecar(format!(
+                "configured Python project '{}' does not exist; update the plugin's project setting or set sidecar.python",
+                project.display()
+            )));
+        }
         let venv_python = project.join(".venv").join("bin").join("python");
         if venv_python.is_file() {
             let mut args = vec!["-m".to_owned(), module];
@@ -548,26 +644,40 @@ pub fn resolve_command(
         }
     }
 
-    if find_in_path(&settings.uv).is_some() {
-        let mut args = Vec::new();
-        if let Some(project) = &project {
-            args.push("run".to_owned());
-            args.push("--project".to_owned());
-            args.push(project.to_string_lossy().into_owned());
-        } else {
-            args.push("run".to_owned());
+    if let Some(venv) = env::var_os("VIRTUAL_ENV").map(PathBuf::from) {
+        let venv_python = venv.join("bin").join("python");
+        if venv_python.is_file() {
+            let mut args = vec!["-m".to_owned(), module];
+            args.extend(extra_args);
+            return Ok(SidecarCommand {
+                label: render_command(&venv_python.to_string_lossy(), &args),
+                program: venv_python.to_string_lossy().into_owned(),
+                args,
+                cwd: working_dir,
+                project: configured_project,
+            });
         }
-        args.push("python".to_owned());
-        args.push("-m".to_owned());
-        args.push(module);
-        args.extend(extra_args);
-        return Ok(SidecarCommand {
-            label: render_command(&settings.uv, &args),
-            program: settings.uv.clone(),
-            args,
-            cwd: working_dir.clone(),
-            project,
-        });
+    }
+
+    if let Some(project) = &configured_project {
+        if find_in_path(&settings.uv).is_some() {
+            let mut args = vec![
+                "run".to_owned(),
+                "--project".to_owned(),
+                project.to_string_lossy().into_owned(),
+                "python".to_owned(),
+                "-m".to_owned(),
+                module,
+            ];
+            args.extend(extra_args);
+            return Ok(SidecarCommand {
+                label: render_command(&settings.uv, &args),
+                program: settings.uv.clone(),
+                args,
+                cwd: working_dir.or_else(|| Some(project.clone())),
+                project: Some(project.clone()),
+            });
+        }
     }
 
     if find_in_path("python3").is_some() {
@@ -578,7 +688,7 @@ pub fn resolve_command(
             program: "python3".to_owned(),
             args,
             cwd: working_dir,
-            project,
+            project: configured_project,
         });
     }
 
@@ -664,6 +774,9 @@ fn sidecar_config(backend: &BackendConfig) -> Value {
         "reasoning_effort": backend.reasoning_effort,
         "thinking": backend.thinking,
         "reasoning_budget": backend.reasoning_budget,
+        "paradee_voice": backend.paradee_voice,
+        "paradee_speed": backend.paradee_speed,
+        "paradee_output_dir": backend.paradee_output_dir,
         "args": backend.args,
         "extra": backend.extra,
     })
@@ -695,12 +808,84 @@ mod tests {
     fn explicit_python_wins() {
         let mut backend = backend();
         backend.command = None;
+        let python = std::env::current_exe().unwrap();
         let settings = SidecarSettings {
-            python: Some(PathBuf::from("/custom/python")),
+            python: Some(python.clone()),
             ..SidecarSettings::default()
         };
         let command = resolve_command(&backend, &settings).unwrap();
-        assert_eq!(command.program, "/custom/python");
+        assert_eq!(command.program, python.to_string_lossy());
         assert_eq!(command.args, vec!["-m", "lightai_sidecar"]);
+    }
+
+    #[test]
+    fn missing_interpreter_is_reported_before_spawn() {
+        let mut backend = backend();
+        backend.command = None;
+        let settings = SidecarSettings {
+            python: Some(PathBuf::from("/definitely/missing/python")),
+            ..SidecarSettings::default()
+        };
+        let error = resolve_command(&backend, &settings)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not exist"), "{error}");
+    }
+
+    #[test]
+    fn missing_project_is_reported_before_spawn() {
+        let mut backend = backend();
+        backend.command = None;
+        backend.project = Some(PathBuf::from("/definitely/missing/project"));
+        let error = resolve_command(&backend, &SidecarSettings::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Python project"), "{error}");
+    }
+
+    #[test]
+    fn prefers_project_venv_python() {
+        let root = std::env::temp_dir().join(format!(
+            "lightai-sidecar-venv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin = root.join(".venv").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let python = bin.join("python");
+        std::fs::write(&python, b"").unwrap();
+
+        let mut backend = backend();
+        backend.command = None;
+        backend.project = Some(root.clone());
+        let command = resolve_command(&backend, &SidecarSettings::default()).unwrap();
+        assert_eq!(command.program, python.to_string_lossy());
+        assert_eq!(command.args, vec!["-m", "lightai_sidecar"]);
+        assert_eq!(command.project, Some(root.clone()));
+        assert_eq!(command.cwd, Some(root.clone()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reports_stderr_and_exit_status_when_stdout_closes() {
+        let mut manifest = PluginManifest::mock("closed_sidecar", "unused");
+        manifest.backend.kind = AdapterKind::PythonSidecar;
+        manifest.backend.command = Some(vec![
+            "sh".into(),
+            "-c".into(),
+            "printf 'fatal: missing dependency\\n' >&2; exit 7".into(),
+        ]);
+        let plugin = PythonSidecarPlugin::new(manifest, SidecarSettings::default());
+        match plugin.health().await {
+            HealthStatus::Unreachable { reason } => {
+                assert!(reason.contains("closed stdout"), "{reason}");
+                assert!(reason.contains("exit status: 7"), "{reason}");
+                assert!(reason.contains("fatal: missing dependency"), "{reason}");
+            }
+            other => panic!("expected unreachable sidecar, got {other:?}"),
+        }
     }
 }
